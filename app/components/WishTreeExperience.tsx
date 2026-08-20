@@ -379,6 +379,10 @@ export default function WishTreeExperience() {
         <span className="wish-tree-brand-name">桃夭愿境</span>
       </header>
 
+      <form className="wish-logout" action="/api/logout" method="post">
+        <button type="submit" aria-label="退出当前账号">退出登录</button>
+      </form>
+
       <section className="wish-tree-intro">
         <p className="wish-tree-kicker">一念花开 · 万愿归枝</p>
         <h1 id="wish-tree-title">把心愿，交给春风</h1>

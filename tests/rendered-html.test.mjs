@@ -37,7 +37,9 @@ test("production SSR renders the peach-blossom wish experience", async () => {
   assert.match(html, /<button[^>]*\bclass=["'][^"']*wish-trigger[^"']*["'][^>]*>/i);
   assert.match(html, /许下心愿/);
   assert.match(html, /<canvas[^>]*\bclass=["'][^"']*peach-tree-canvas/i);
-  assert.match(html, /class=["'][^"']*wish-blossom-layer/i);
+  assert.match(html, /class=["'][^"']*wish-community-panel/i);
+  assert.match(html, /打开万愿花册/);
+  assert.match(html, /正从共享桃树取回心愿/);
   assert.match(html, /<form[^>]*\baction=["']\/api\/logout["']/i);
 
   assert.doesNotMatch(
@@ -56,8 +58,11 @@ test("wish experience source retains the complete wish-flow landmarks", async ()
   assert.match(source, /说出你的愿望/);
   assert.match(source, /确认心愿/);
   assert.match(source, /心愿已化作信笺，正穿过桃花飞向枝头。/);
-  assert.match(source, /长成了一朵可以轻触的桃花。/);
+  assert.match(source, /所有设备都能看到这朵花。/);
   assert.match(source, /className="wish-letter wish-letter--flying"/);
-  assert.match(source, /className="wish-blossom-node"/);
+  assert.match(source, /\/api\/wishes\/canopy/);
+  assert.match(source, /method: "DELETE"/);
+  assert.match(source, /LEGACY_MIGRATION_KEY/);
+  assert.match(source, /万愿花册/);
   assert.match(source, /role="dialog"/);
 });

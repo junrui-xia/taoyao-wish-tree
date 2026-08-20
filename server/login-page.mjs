@@ -398,7 +398,7 @@ export function renderLoginPage(nonce) {
             </div>
             <div class="field">
               <label for="login-password">密码</label>
-              <div class="input-shell"><input id="login-password" name="password" type="password" autocomplete="current-password" minlength="6" maxlength="128" placeholder="请输入密码" required></div>
+              <div class="input-shell"><input id="login-password" name="password" type="password" autocomplete="current-password" minlength="3" maxlength="128" placeholder="请输入密码" required></div>
             </div>
             <div class="error" id="login-error" role="alert" aria-live="polite"></div>
             <button class="submit" type="submit">步入愿境</button>
@@ -468,8 +468,9 @@ export function renderLoginPage(nonce) {
           error.textContent = "账号需为 3—24 位字母、数字、横线或下划线";
           return;
         }
-        if (password.length < 6 || password.length > 128) {
-          error.textContent = "密码长度需为 6—128 位";
+        const minimumPasswordLength = endpoint === "/api/register" ? 6 : 3;
+        if (password.length < minimumPasswordLength || password.length > 128) {
+          error.textContent = "密码长度需为 " + minimumPasswordLength + "—128 位";
           return;
         }
         if (endpoint === "/api/register" && password !== String(values.get("confirm") || "")) {

@@ -5,7 +5,15 @@ import { useEffect, useRef } from "react";
 export interface PeachTreeCanvasProps {
   awakened: boolean;
   burstToken: number;
+  wishes: readonly WishCanvasItem[];
+  totalWishes?: number;
+  onWishSelect?: (wishId: string, source: HTMLCanvasElement) => void;
 }
+
+export type WishCanvasItem = {
+  id: string;
+  seed?: number | string;
+};
 
 type Point = { x: number; y: number };
 
@@ -71,11 +79,86 @@ type SettledBloom = Point & {
 type SceneController = {
   repaint: () => void;
   triggerBurst: () => void;
+  updateWishes: () => void;
+};
+
+type SharedWishPoint = Point & {
+  id: string;
+  radius: number;
+  tone: number;
 };
 
 const DESIGN_WIDTH = 1000;
 const DESIGN_HEIGHT = 900;
 const TAU = Math.PI * 2;
+const WISH_HIT_CELL = 18;
+
+function hashText(value: string) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function createWishSlots() {
+  const slots: Point[] = [];
+  const columns = 280;
+  const rows = 160;
+  for (let row = 0; row < rows; row += 1) {
+    const normalizedY = (row + 0.5) / rows;
+    for (let column = 0; column < columns; column += 1) {
+      const normalizedX = (column + 0.5) / columns;
+      const main = ((normalizedX - 0.5) / 0.49) ** 2 + ((normalizedY - 0.47) / 0.46) ** 2 <= 1;
+      const leftLobe = ((normalizedX - 0.23) / 0.25) ** 2 + ((normalizedY - 0.46) / 0.34) ** 2 <= 1;
+      const rightLobe = ((normalizedX - 0.78) / 0.25) ** 2 + ((normalizedY - 0.46) / 0.35) ** 2 <= 1;
+      const crown = ((normalizedX - 0.52) / 0.35) ** 2 + ((normalizedY - 0.22) / 0.22) ** 2 <= 1;
+      if (!(main || leftLobe || rightLobe || crown)) continue;
+      slots.push({
+        x: 62 + normalizedX * 876,
+        y: 42 + normalizedY * 590,
+      });
+    }
+  }
+  return slots;
+}
+
+const SHARED_WISH_SLOTS = createWishSlots();
+
+function sharedWishRadius(count: number) {
+  if (count <= 80) return 10;
+  if (count <= 400) return 7.2;
+  if (count <= 1600) return 5.2;
+  if (count <= 6000) return 3.5;
+  if (count <= 12000) return 2.5;
+  return 1.8;
+}
+
+function layoutSharedWishes(wishes: readonly WishCanvasItem[]) {
+  const occupied = new Uint8Array(SHARED_WISH_SLOTS.length);
+  const ordered = [...wishes].sort((a, b) => a.id.localeCompare(b.id));
+  const radius = sharedWishRadius(ordered.length);
+  return ordered.map((wish, index): SharedWishPoint => {
+    const source = `${wish.seed ?? ""}:${wish.id}`;
+    const hash = hashText(source);
+    let slotIndex = hash % SHARED_WISH_SLOTS.length;
+    let probes = 0;
+    while (occupied[slotIndex] && probes < SHARED_WISH_SLOTS.length) {
+      slotIndex = (slotIndex + 1) % SHARED_WISH_SLOTS.length;
+      probes += 1;
+    }
+    if (probes < SHARED_WISH_SLOTS.length) occupied[slotIndex] = 1;
+    const slot = SHARED_WISH_SLOTS[slotIndex];
+    return {
+      id: wish.id,
+      x: slot?.x ?? 90 + ((hash & 0xffff) / 0xffff) * 820,
+      y: slot?.y ?? 70 + (((hash >>> 16) & 0xffff) / 0xffff) * 520,
+      radius,
+      tone: (hash + index) % 4,
+    };
+  });
+}
 
 const clamp = (value: number, min = 0, max = 1) =>
   Math.min(max, Math.max(min, value));
@@ -198,11 +281,15 @@ function createTreeModel() {
     depth: number;
     layer: 0 | 1 | 2;
   }> = [
+    { x: 514, y: 626, length: 224, angle: -2.92, width: 35, depth: 4, layer: 0 },
     { x: 520, y: 592, length: 154, angle: -2.72, width: 31, depth: 3, layer: 0 },
+    { x: 518, y: 562, length: 216, angle: -2.46, width: 30, depth: 4, layer: 1 },
     { x: 524, y: 535, length: 176, angle: -2.22, width: 27, depth: 4, layer: 1 },
     { x: 535, y: 472, length: 178, angle: -1.57, width: 25, depth: 4, layer: 1 },
     { x: 542, y: 504, length: 178, angle: -0.94, width: 29, depth: 4, layer: 2 },
+    { x: 548, y: 552, length: 218, angle: -0.68, width: 30, depth: 4, layer: 2 },
     { x: 555, y: 574, length: 162, angle: -0.43, width: 31, depth: 4, layer: 1 },
+    { x: 552, y: 625, length: 220, angle: -0.19, width: 35, depth: 4, layer: 0 },
     { x: 529, y: 650, length: 142, angle: -2.48, width: 34, depth: 3, layer: 0 },
   ];
 
@@ -360,9 +447,14 @@ function drawPetalShape(
 export default function PeachTreeCanvas({
   awakened,
   burstToken,
+  wishes,
+  totalWishes = wishes.length,
+  onWishSelect,
 }: PeachTreeCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const awakenedRef = useRef(awakened);
+  const wishesRef = useRef(wishes);
+  const onWishSelectRef = useRef(onWishSelect);
   const controllerRef = useRef<SceneController | null>(null);
   const previousBurstTokenRef = useRef(burstToken);
   const sceneMountedRef = useRef(false);
@@ -371,6 +463,15 @@ export default function PeachTreeCanvas({
     awakenedRef.current = awakened;
     controllerRef.current?.repaint();
   }, [awakened]);
+
+  useEffect(() => {
+    wishesRef.current = wishes;
+    controllerRef.current?.updateWishes();
+  }, [wishes]);
+
+  useEffect(() => {
+    onWishSelectRef.current = onWishSelect;
+  }, [onWishSelect]);
 
   useEffect(() => {
     if (!sceneMountedRef.current) {
@@ -402,9 +503,97 @@ export default function PeachTreeCanvas({
     let awakenLevel = awakenedRef.current ? 1 : 0;
     let spawnBudget = 0;
     let reducedBurstAccent = 0;
+    let sceneScale = 1;
+    let sceneOffsetX = 0;
+    let sceneOffsetY = 0;
+    let sharedWishPoints: SharedWishPoint[] = [];
+    let hoveredWishId: string | null = null;
+    let hoveredWishPoint: SharedWishPoint | null = null;
     const fallingPetals: FallingPetal[] = [];
     const burstWaves: BurstWave[] = [];
     const settledBlooms: SettledBloom[] = [];
+    const sharedWishBins = new Map<string, SharedWishPoint[]>();
+    const sharedWishLayer = document.createElement("canvas");
+    sharedWishLayer.width = DESIGN_WIDTH;
+    sharedWishLayer.height = DESIGN_HEIGHT;
+    const sharedWishContext = sharedWishLayer.getContext("2d", { alpha: true });
+
+    const wishBinKey = (x: number, y: number) =>
+      `${Math.floor(x / WISH_HIT_CELL)}:${Math.floor(y / WISH_HIT_CELL)}`;
+
+    const rebuildSharedWishes = () => {
+      sharedWishPoints = layoutSharedWishes(wishesRef.current);
+      hoveredWishPoint = hoveredWishId
+        ? sharedWishPoints.find((point) => point.id === hoveredWishId) ?? null
+        : null;
+      sharedWishBins.clear();
+      sharedWishPoints.forEach((point) => {
+        const key = wishBinKey(point.x, point.y);
+        const bin = sharedWishBins.get(key);
+        if (bin) bin.push(point);
+        else sharedWishBins.set(key, [point]);
+      });
+      if (!sharedWishContext) return;
+      sharedWishContext.clearRect(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT);
+      const detailed = sharedWishPoints.length <= 1800;
+      sharedWishPoints.forEach((point) => {
+        const palette = ["#ffd7e2", "#ffadc5", "#f486ac", "#ffe9e5"];
+        sharedWishContext.save();
+        sharedWishContext.translate(point.x, point.y);
+        if (detailed) {
+          sharedWishContext.fillStyle = palette[point.tone];
+          for (let petal = 0; petal < 5; petal += 1) {
+            sharedWishContext.save();
+            sharedWishContext.rotate((petal / 5) * TAU);
+            sharedWishContext.beginPath();
+            sharedWishContext.ellipse(0, -point.radius * 0.72, point.radius * 0.42, point.radius * 0.72, 0, 0, TAU);
+            sharedWishContext.fill();
+            sharedWishContext.restore();
+          }
+          sharedWishContext.fillStyle = "#f5d998";
+          sharedWishContext.beginPath();
+          sharedWishContext.arc(0, 0, Math.max(0.9, point.radius * 0.24), 0, TAU);
+          sharedWishContext.fill();
+        } else {
+          sharedWishContext.fillStyle = palette[point.tone];
+          sharedWishContext.beginPath();
+          sharedWishContext.arc(0, 0, point.radius, 0, TAU);
+          sharedWishContext.fill();
+          if (point.radius >= 2.4) {
+            sharedWishContext.fillStyle = "rgba(255, 241, 205, .9)";
+            sharedWishContext.beginPath();
+            sharedWishContext.arc(0, 0, Math.max(0.65, point.radius * 0.25), 0, TAU);
+            sharedWishContext.fill();
+          }
+        }
+        sharedWishContext.restore();
+      });
+    };
+
+    const findWishAt = (clientX: number, clientY: number) => {
+      if (!sharedWishPoints.length || sceneScale <= 0) return null;
+      const bounds = canvas.getBoundingClientRect();
+      const x = (clientX - bounds.left - sceneOffsetX) / sceneScale;
+      const y = (clientY - bounds.top - sceneOffsetY) / sceneScale;
+      const cellX = Math.floor(x / WISH_HIT_CELL);
+      const cellY = Math.floor(y / WISH_HIT_CELL);
+      let nearest: SharedWishPoint | null = null;
+      let nearestDistance = Number.POSITIVE_INFINITY;
+      for (let offsetY = -1; offsetY <= 1; offsetY += 1) {
+        for (let offsetX = -1; offsetX <= 1; offsetX += 1) {
+          const bin = sharedWishBins.get(`${cellX + offsetX}:${cellY + offsetY}`) ?? [];
+          for (const point of bin) {
+            const distance = Math.hypot(point.x - x, point.y - y);
+            if (distance < nearestDistance) {
+              nearest = point;
+              nearestDistance = distance;
+            }
+          }
+        }
+      }
+      const threshold = Math.max(7, sharedWishPoints[0]?.radius * 1.4 || 7);
+      return nearestDistance <= threshold ? nearest : null;
+    };
 
     const createFallingPetal = (prewarm = false): FallingPetal => ({
       x: 105 + particleRandom() * 790,
@@ -453,17 +642,17 @@ export default function PeachTreeCanvas({
       context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
       context.clearRect(0, 0, cssWidth, cssHeight);
       const isPortrait = cssWidth / cssHeight < 0.78;
-      const scale = isPortrait
+      sceneScale = isPortrait
         ? Math.max(
-            (cssWidth / DESIGN_WIDTH) * 1.58,
-            (cssHeight / DESIGN_HEIGHT) * 0.64,
+            (cssWidth / DESIGN_WIDTH) * 1.7,
+            (cssHeight / DESIGN_HEIGHT) * 0.68,
           )
         : Math.min(cssWidth / DESIGN_WIDTH, cssHeight / DESIGN_HEIGHT);
-      const offsetX = (cssWidth - DESIGN_WIDTH * scale) / 2;
-      const offsetY = cssHeight - DESIGN_HEIGHT * scale;
+      sceneOffsetX = (cssWidth - DESIGN_WIDTH * sceneScale) / 2;
+      sceneOffsetY = cssHeight - DESIGN_HEIGHT * sceneScale;
       context.save();
-      context.translate(offsetX, offsetY);
-      context.scale(scale, scale);
+      context.translate(sceneOffsetX, sceneOffsetY);
+      context.scale(sceneScale, sceneScale);
     };
 
     const drawGroundMist = (time: number) => {
@@ -735,6 +924,34 @@ export default function PeachTreeCanvas({
       });
     };
 
+    const drawSharedWishLayer = () => {
+      if (!sharedWishPoints.length) return;
+      context.save();
+      context.globalAlpha = 0.9;
+      context.drawImage(sharedWishLayer, 0, 0, DESIGN_WIDTH, DESIGN_HEIGHT);
+      if (hoveredWishPoint) {
+        const hovered = hoveredWishPoint;
+        context.globalCompositeOperation = "screen";
+        const haloRadius = Math.max(18, hovered.radius * 2.8);
+        const halo = context.createRadialGradient(
+          hovered.x,
+          hovered.y,
+          1,
+          hovered.x,
+          hovered.y,
+          haloRadius,
+        );
+        halo.addColorStop(0, "rgba(255, 248, 236, .92)");
+        halo.addColorStop(0.32, "rgba(255, 137, 178, .55)");
+        halo.addColorStop(1, "rgba(244, 76, 145, 0)");
+        context.fillStyle = halo;
+        context.beginPath();
+        context.arc(hovered.x, hovered.y, haloRadius, 0, TAU);
+        context.fill();
+      }
+      context.restore();
+    };
+
     const drawBurstWaves = (time: number) => {
       context.save();
       context.globalCompositeOperation = "screen";
@@ -857,6 +1074,7 @@ export default function PeachTreeCanvas({
       drawBlossomsForLayer(1, time, motion);
       drawBlossomsForLayer(2, time, motion);
       drawSettledBlooms(time);
+      drawSharedWishLayer();
       drawMotes(time);
       drawFallingPetals(time, 1);
       drawFallingPetals(time, 2);
@@ -955,7 +1173,13 @@ export default function PeachTreeCanvas({
       }
     };
 
-    controllerRef.current = { repaint, triggerBurst };
+    const updateWishes = () => {
+      rebuildSharedWishes();
+      if (reducedMotion) draw(performance.now());
+    };
+
+    rebuildSharedWishes();
+    controllerRef.current = { repaint, triggerBurst, updateWishes };
     sceneMountedRef.current = true;
 
     const onMotionPreferenceChange = (event: MediaQueryListEvent) => {
@@ -979,6 +1203,29 @@ export default function PeachTreeCanvas({
       }
     };
 
+    const onPointerMove = (event: PointerEvent) => {
+      const match = findWishAt(event.clientX, event.clientY);
+      const nextHoveredId = match?.id ?? null;
+      canvas.style.cursor = nextHoveredId ? "pointer" : "default";
+      if (nextHoveredId === hoveredWishId) return;
+      hoveredWishId = nextHoveredId;
+      hoveredWishPoint = match;
+      if (reducedMotion) draw(performance.now());
+    };
+
+    const onPointerLeave = () => {
+      canvas.style.cursor = "default";
+      if (!hoveredWishId) return;
+      hoveredWishId = null;
+      hoveredWishPoint = null;
+      if (reducedMotion) draw(performance.now());
+    };
+
+    const onCanvasClick = (event: MouseEvent) => {
+      const match = findWishAt(event.clientX, event.clientY);
+      if (match) onWishSelectRef.current?.(match.id, canvas);
+    };
+
     const resizeObserver = new ResizeObserver(() => {
       resize();
       if (reducedMotion) draw(performance.now());
@@ -986,6 +1233,9 @@ export default function PeachTreeCanvas({
     resizeObserver.observe(canvas);
     motionQuery.addEventListener("change", onMotionPreferenceChange);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerleave", onPointerLeave);
+    canvas.addEventListener("click", onCanvasClick);
     resize();
     if (reducedMotion) draw(performance.now());
     else startAnimation();
@@ -997,6 +1247,9 @@ export default function PeachTreeCanvas({
       resizeObserver.disconnect();
       motionQuery.removeEventListener("change", onMotionPreferenceChange);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerleave", onPointerLeave);
+      canvas.removeEventListener("click", onCanvasClick);
     };
   }, []);
 
@@ -1004,12 +1257,14 @@ export default function PeachTreeCanvas({
     <canvas
       ref={canvasRef}
       className="peach-tree-canvas"
-      aria-hidden="true"
+      role="img"
+      aria-label={`共享心愿桃树，当前树冠呈现最新 ${wishes.length} 朵花，全库共 ${totalWishes} 条心愿。可使用万愿花册搜索全部心愿。`}
+      tabIndex={-1}
       style={{
         display: "block",
         width: "100%",
         height: "100%",
-        pointerEvents: "none",
+        pointerEvents: wishes.length ? "auto" : "none",
       }}
     />
   );

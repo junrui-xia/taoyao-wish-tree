@@ -518,7 +518,12 @@ export function renderLoginPage(nonce) {
 
       const canvas = document.getElementById("realm");
       const ctx = canvas.getContext("2d", { alpha: true });
+      const treeLayer = document.createElement("canvas");
+      const treeCtx = treeLayer.getContext("2d", { alpha: true });
       const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const MAX_CANVAS_PIXELS = 3000000;
+      const MOBILE_DPR_CAP = 1.35;
+      const FRAME_INTERVAL = 32;
       let width = 0;
       let height = 0;
       let dpr = 1;
@@ -527,20 +532,42 @@ export function renderLoginPage(nonce) {
       let petals = [];
       let lights = [];
 
+      if (!ctx || !treeCtx) return;
+
       function hash(seed) {
         const value = Math.sin(seed * 78.233 + 12.9898) * 43758.5453;
         return value - Math.floor(value);
       }
 
-      function resize() {
-        width = window.innerWidth;
-        height = window.innerHeight;
-        dpr = Math.min(window.devicePixelRatio || 1, 2);
+      function viewportDpr(nextWidth, nextHeight) {
+        const cap = nextWidth <= 850 ? MOBILE_DPR_CAP : 2;
+        const pixelBudget = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, nextWidth * nextHeight));
+        return Math.min(window.devicePixelRatio || 1, cap, pixelBudget);
+      }
+
+      function inputIsFocused() {
+        return document.activeElement?.tagName === "INPUT";
+      }
+
+      function resize(force) {
+        const nextWidth = Math.max(1, window.innerWidth);
+        const nextHeight = Math.max(1, window.innerHeight);
+        const widthChanged = Math.abs(nextWidth - width) > 1;
+        const heightChanged = Math.abs(nextHeight - height) > 1;
+        if (!force && !widthChanged && !heightChanged) return;
+        if (!force && !widthChanged && inputIsFocused()) return;
+
+        width = nextWidth;
+        height = nextHeight;
+        dpr = viewportDpr(width, height);
         canvas.width = Math.round(width * dpr);
         canvas.height = Math.round(height * dpr);
         canvas.style.width = width + "px";
         canvas.style.height = height + "px";
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        treeLayer.width = canvas.width;
+        treeLayer.height = canvas.height;
+        treeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
         const count = Math.max(36, Math.min(105, Math.round(width * height / 14500)));
         petals = Array.from({ length: count }, (_, index) => ({
@@ -559,62 +586,67 @@ export function renderLoginPage(nonce) {
           r: 1 + hash(index + 310) * 2,
           phase: hash(index + 340) * Math.PI * 2
         }));
-        draw(0, true);
+        drawTreeCache();
+        const frameTime = motion.matches ? 0 : performance.now();
+        renderFrame(frameTime);
+        last = frameTime;
+        ensureAnimation();
       }
 
-      function blossom(x, y, size, rotation, alpha) {
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.rotate(rotation);
-        ctx.globalAlpha = alpha;
-        ctx.shadowColor = "rgba(255,139,190,.7)";
-        ctx.shadowBlur = size * 1.8;
+      function blossom(target, x, y, size, rotation, alpha) {
+        target.save();
+        target.translate(x, y);
+        target.rotate(rotation);
+        target.globalAlpha = alpha;
+        target.shadowColor = "rgba(255,139,190,.7)";
+        target.shadowBlur = size * 1.8;
+        const gradient = target.createRadialGradient(0, -size * .25, 0, 0, -size * .25, size);
+        gradient.addColorStop(0, "#fff8fb");
+        gradient.addColorStop(.42, "#ffc2d9");
+        gradient.addColorStop(1, "rgba(219,91,145,.6)");
+        target.fillStyle = gradient;
         for (let petal = 0; petal < 5; petal += 1) {
-          ctx.rotate(Math.PI * 2 / 5);
-          const gradient = ctx.createRadialGradient(0, -size * .25, 0, 0, -size * .25, size);
-          gradient.addColorStop(0, "#fff8fb");
-          gradient.addColorStop(.42, "#ffc2d9");
-          gradient.addColorStop(1, "rgba(219,91,145,.6)");
-          ctx.fillStyle = gradient;
-          ctx.beginPath();
-          ctx.moveTo(0, 0);
-          ctx.bezierCurveTo(-size * .72, -size * .28, -size * .56, -size * 1.14, 0, -size * 1.26);
-          ctx.bezierCurveTo(size * .56, -size * 1.14, size * .72, -size * .28, 0, 0);
-          ctx.fill();
+          target.rotate(Math.PI * 2 / 5);
+          target.beginPath();
+          target.moveTo(0, 0);
+          target.bezierCurveTo(-size * .72, -size * .28, -size * .56, -size * 1.14, 0, -size * 1.26);
+          target.bezierCurveTo(size * .56, -size * 1.14, size * .72, -size * .28, 0, 0);
+          target.fill();
         }
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = "#f5cf7c";
-        ctx.beginPath();
-        ctx.arc(0, 0, Math.max(1, size * .16), 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+        target.shadowBlur = 0;
+        target.fillStyle = "#f5cf7c";
+        target.beginPath();
+        target.arc(0, 0, Math.max(1, size * .16), 0, Math.PI * 2);
+        target.fill();
+        target.restore();
       }
 
-      function drawBranch(length, thickness, depth, seed, time) {
-        const sway = motion.matches ? 0 : Math.sin(time * .00042 + seed * 1.71) * (.003 + (8 - depth) * .0018);
-        ctx.rotate(sway);
+      function drawBranch(target, length, thickness, depth, seed) {
+        const restingSway = Math.sin(seed * 1.71) * (.003 + (8 - depth) * .0018);
+        target.rotate(restingSway);
         const bend = (hash(seed + 2) - .5) * length * .24;
-        const branchGradient = ctx.createLinearGradient(0, 0, bend, -length);
+        const branchGradient = target.createLinearGradient(0, 0, bend, -length);
         branchGradient.addColorStop(0, depth > 5 ? "#3d2230" : "#593044");
         branchGradient.addColorStop(1, "#75415b");
-        ctx.strokeStyle = branchGradient;
-        ctx.lineWidth = thickness;
-        ctx.lineCap = "round";
-        ctx.beginPath();
-        ctx.moveTo(0, 3);
-        ctx.bezierCurveTo(bend * .15, -length * .34, bend * 1.2, -length * .68, bend, -length);
-        ctx.stroke();
+        target.strokeStyle = branchGradient;
+        target.lineWidth = thickness;
+        target.lineCap = "round";
+        target.beginPath();
+        target.moveTo(0, 3);
+        target.bezierCurveTo(bend * .15, -length * .34, bend * 1.2, -length * .68, bend, -length);
+        target.stroke();
 
-        ctx.translate(bend, -length);
+        target.translate(bend, -length);
         if (depth <= 2) {
           const flowerCount = depth === 0 ? 2 : 1;
           for (let index = 0; index < flowerCount; index += 1) {
             const size = 3.2 + hash(seed + index * 9) * 4.3;
             blossom(
+              target,
               (hash(seed + index * 13) - .5) * 12,
               (hash(seed + index * 17) - .5) * 10,
               size,
-              hash(seed + index * 21) * 6.28 + time * .00003,
+              hash(seed + index * 21) * 6.28,
               .65 + hash(seed + index * 29) * .32
             );
           }
@@ -622,45 +654,46 @@ export function renderLoginPage(nonce) {
         if (depth === 0) return;
 
         const split = depth > 6 ? .48 : .58;
-        ctx.save();
-        ctx.rotate(-split - hash(seed + 4) * .22);
-        drawBranch(length * (.70 + hash(seed + 8) * .06), thickness * .69, depth - 1, seed * 2 + 1, time);
-        ctx.restore();
+        target.save();
+        target.rotate(-split - hash(seed + 4) * .22);
+        drawBranch(target, length * (.70 + hash(seed + 8) * .06), thickness * .69, depth - 1, seed * 2 + 1);
+        target.restore();
 
-        ctx.save();
-        ctx.rotate(split + hash(seed + 12) * .22);
-        drawBranch(length * (.68 + hash(seed + 16) * .08), thickness * .67, depth - 1, seed * 2 + 2, time);
-        ctx.restore();
+        target.save();
+        target.rotate(split + hash(seed + 12) * .22);
+        drawBranch(target, length * (.68 + hash(seed + 16) * .08), thickness * .67, depth - 1, seed * 2 + 2);
+        target.restore();
 
         if (depth === 5 || (depth === 3 && hash(seed + 20) > .58)) {
-          ctx.save();
-          ctx.rotate((hash(seed + 24) - .5) * .34);
-          drawBranch(length * .56, thickness * .58, depth - 2, seed * 3 + 7, time);
-          ctx.restore();
+          target.save();
+          target.rotate((hash(seed + 24) - .5) * .34);
+          drawBranch(target, length * .56, thickness * .58, depth - 2, seed * 3 + 7);
+          target.restore();
         }
       }
 
-      function drawTree(time) {
+      function drawTreeCache() {
         const compact = width <= 850;
         const treeX = compact ? width * .72 : width * .77;
         const treeY = height * 1.04;
         const scale = Math.min(compact ? width / 540 : width / 1250, height / 850);
 
-        ctx.save();
-        ctx.translate(treeX, treeY);
-        ctx.scale(Math.max(.72, scale), Math.max(.72, scale));
-        ctx.rotate(-.12);
-        ctx.shadowColor = "rgba(24,7,24,.38)";
-        ctx.shadowBlur = 13;
-        drawBranch(205, 29, 8, 4, time);
-        ctx.restore();
+        treeCtx.clearRect(0, 0, width, height);
+        treeCtx.save();
+        treeCtx.translate(treeX, treeY);
+        treeCtx.scale(Math.max(.72, scale), Math.max(.72, scale));
+        treeCtx.rotate(-.12);
+        treeCtx.shadowColor = "rgba(24,7,24,.38)";
+        treeCtx.shadowBlur = 13;
+        drawBranch(treeCtx, 205, 29, 8, 4);
+        treeCtx.restore();
 
-        ctx.save();
-        ctx.translate(treeX - 13 * scale, treeY - 132 * scale);
-        ctx.scale(Math.max(.72, scale), Math.max(.72, scale));
-        ctx.rotate(-1.04);
-        drawBranch(133, 13, 6, 97, time);
-        ctx.restore();
+        treeCtx.save();
+        treeCtx.translate(treeX - 13 * scale, treeY - 132 * scale);
+        treeCtx.scale(Math.max(.72, scale), Math.max(.72, scale));
+        treeCtx.rotate(-1.04);
+        drawBranch(treeCtx, 133, 13, 6, 97);
+        treeCtx.restore();
       }
 
       function drawPetal(petal, time) {
@@ -672,7 +705,6 @@ export function renderLoginPage(nonce) {
         ctx.rotate(petal.spin + seconds * .35);
         ctx.scale(1, .62);
         ctx.globalAlpha = petal.opacity;
-        ctx.fillStyle = "#ffc1d8";
         ctx.beginPath();
         ctx.moveTo(0, -petal.size);
         ctx.bezierCurveTo(petal.size, -petal.size * .6, petal.size * .85, petal.size * .62, 0, petal.size);
@@ -681,46 +713,71 @@ export function renderLoginPage(nonce) {
         ctx.restore();
       }
 
-      function draw(time, force) {
-        if (!ctx) return;
-        if (!force && time - last < 28) {
-          raf = requestAnimationFrame(draw);
-          return;
-        }
-        last = time;
+      function renderFrame(time) {
         ctx.clearRect(0, 0, width, height);
-        drawTree(time);
+        ctx.save();
+        ctx.translate(motion.matches ? 0 : Math.sin(time * .00033) * 1.4, 0);
+        ctx.drawImage(treeLayer, 0, 0, width, height);
+        ctx.restore();
+        ctx.fillStyle = "#ffc1d8";
         petals.forEach((petal) => drawPetal(petal, motion.matches ? 0 : time));
+        ctx.fillStyle = "#ffe6ad";
+        ctx.shadowColor = "#ffd79b";
+        ctx.shadowBlur = 9;
         lights.forEach((light) => {
           const glow = .25 + (Math.sin(time * .0015 + light.phase) + 1) * .22;
           ctx.globalAlpha = motion.matches ? .35 : glow;
-          ctx.fillStyle = "#ffe6ad";
-          ctx.shadowColor = "#ffd79b";
-          ctx.shadowBlur = 9;
           ctx.beginPath();
           ctx.arc(light.x, light.y + Math.sin(time * .0004 + light.phase) * 9, light.r, 0, Math.PI * 2);
           ctx.fill();
         });
         ctx.globalAlpha = 1;
         ctx.shadowBlur = 0;
-        if (!motion.matches) raf = requestAnimationFrame(draw);
+      }
+
+      function stopAnimation() {
+        if (raf) cancelAnimationFrame(raf);
+        raf = 0;
+      }
+
+      function ensureAnimation() {
+        if (!raf && !document.hidden && !motion.matches) {
+          raf = requestAnimationFrame(animationFrame);
+        }
+      }
+
+      function animationFrame(time) {
+        raf = 0;
+        if (document.hidden || motion.matches) return;
+        if (time - last >= FRAME_INTERVAL) {
+          last = time;
+          renderFrame(time);
+        }
+        ensureAnimation();
       }
 
       function syncMotion() {
-        cancelAnimationFrame(raf);
-        raf = 0;
-        if (motion.matches) draw(0, true);
-        else raf = requestAnimationFrame(draw);
+        stopAnimation();
+        const frameTime = motion.matches ? 0 : performance.now();
+        renderFrame(frameTime);
+        last = frameTime;
+        ensureAnimation();
       }
 
       let resizeTimer = 0;
-      window.addEventListener("resize", () => {
+      function scheduleResize(delay) {
         window.clearTimeout(resizeTimer);
-        resizeTimer = window.setTimeout(resize, 100);
-      }, { passive: true });
+        resizeTimer = window.setTimeout(() => resize(false), delay || 120);
+      }
+
+      window.addEventListener("resize", () => scheduleResize(120), { passive: true });
+      document.addEventListener("focusout", () => scheduleResize(180), true);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) stopAnimation();
+        else syncMotion();
+      });
       motion.addEventListener?.("change", syncMotion);
-      resize();
-      syncMotion();
+      resize(true);
     })();
   </script>
 </body>

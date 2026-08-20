@@ -10,12 +10,13 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
-import PeachTreeCanvas from "./PeachTreeCanvas";
+import PeachTreeCanvas, { type WishScreenTarget } from "./PeachTreeCanvas";
 
 const LEGACY_STORAGE_KEY = "taoyao-wish-tree-state-v1";
 const LEGACY_MIGRATION_KEY = "taoyao-wish-tree-state-v1-server-migration-consumed";
 const WISH_LIMIT = 120;
 const LETTER_FLIGHT_MS = 2800;
+const BLOSSOM_GROWTH_MS = 720;
 const BOOK_PAGE_SIZE = 12;
 const CANOPY_LIMIT = 20_000;
 
@@ -30,29 +31,6 @@ export type Wish = CanopyBlossom & { text: string; owner: string; createdAt: str
 
 type LegacyWish = { id: string; text: string; createdAt: string };
 type DialogName = "compose" | "view" | "book" | null;
-type BranchPoint = {
-  x: number;
-  y: number;
-  mobileX: number;
-  mobileY: number;
-  rotation: number;
-  scale: number;
-};
-
-const BRANCH_POINTS: BranchPoint[] = [
-  { x: 49, y: 28, mobileX: 50, mobileY: 48, rotation: -10, scale: 0.92 },
-  { x: 58, y: 22, mobileX: 63, mobileY: 44, rotation: 8, scale: 1.08 },
-  { x: 68, y: 27, mobileX: 77, mobileY: 47, rotation: 16, scale: 0.86 },
-  { x: 61, y: 36, mobileX: 68, mobileY: 54, rotation: -6, scale: 1.16 },
-  { x: 47, y: 39, mobileX: 47, mobileY: 56, rotation: -18, scale: 0.88 },
-  { x: 73, y: 43, mobileX: 85, mobileY: 60, rotation: 12, scale: 1.02 },
-  { x: 53, y: 49, mobileX: 56, mobileY: 64, rotation: 7, scale: 1.1 },
-  { x: 65, y: 53, mobileX: 74, mobileY: 67, rotation: -9, scale: 0.94 },
-  { x: 36, y: 33, mobileX: 31, mobileY: 51, rotation: -14, scale: 0.82 },
-  { x: 53, y: 15, mobileX: 55, mobileY: 40, rotation: 5, scale: 0.78 },
-  { x: 72, y: 29, mobileX: 84, mobileY: 49, rotation: 18, scale: 0.8 },
-  { x: 40, y: 47, mobileX: 38, mobileY: 62, rotation: -11, scale: 0.96 },
-];
 
 const PERIPHERAL_BLOSSOMS = [
   { x: 4, y: 24, size: 0.8, delay: 0.08 }, { x: 10, y: 65, size: 1.08, delay: 0.36 },
@@ -67,11 +45,6 @@ const VORTEX_PETALS = Array.from({ length: 22 }, (_, index) => ({
   angle: index * (360 / 22), radius: 92 + (index % 5) * 24,
   delay: (index % 7) * 0.055, size: 7 + (index % 4) * 2,
 }));
-
-function createTemporaryId() {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return `pending-${crypto.randomUUID()}`;
-  return `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
 
 function normalizeWish(candidate: unknown): Wish | null {
   if (!candidate || typeof candidate !== "object") return null;
@@ -169,14 +142,10 @@ function formatWishTime(isoTime: string) {
   return new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
-function flightStyle(sequence: number): CSSProperties {
-  const point = BRANCH_POINTS[sequence % BRANCH_POINTS.length];
+function flightStyle(target: WishScreenTarget): CSSProperties {
   return {
-    "--wish-x": `${point.x}%`, "--wish-y": `${point.y}%`,
-    "--wish-mobile-x": `${point.mobileX}%`, "--wish-mobile-y": `${point.mobileY}%`,
-    "--wish-rotation": `${point.rotation}deg`, "--wish-scale": point.scale,
-    "--wish-flight-x": `${point.x - 50}vw`, "--wish-flight-y": `${point.y - 56}vh`,
-    "--wish-mobile-flight-x": `${point.mobileX - 50}vw`, "--wish-mobile-flight-y": `${point.mobileY - 56}vh`,
+    "--wish-target-x": `${target.x}px`,
+    "--wish-target-y": `${target.y}px`,
   } as CSSProperties;
 }
 
@@ -200,6 +169,8 @@ export default function WishTreeExperience() {
   const [dialog, setDialog] = useState<DialogName>(null);
   const [selectedWish, setSelectedWish] = useState<Wish | null>(null);
   const [flyingWish, setFlyingWish] = useState<Wish | null>(null);
+  const [flightTarget, setFlightTarget] = useState<WishScreenTarget | null>(null);
+  const [flightArrived, setFlightArrived] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -234,6 +205,19 @@ export default function WishTreeExperience() {
   const flightTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const viewRequestTokenRef = useRef(0);
+
+  const handlePendingWishTarget = useCallback((target: WishScreenTarget | null) => {
+    setFlightTarget((current) => {
+      if (!target || !current) return target;
+      if (
+        current.id === target.id &&
+        Math.abs(current.x - target.x) < 0.1 &&
+        Math.abs(current.y - target.y) < 0.1 &&
+        Math.abs(current.radius - target.radius) < 0.1
+      ) return current;
+      return target;
+    });
+  }, []);
 
   const loadSharedState = useCallback(async (signal?: AbortSignal) => {
     setLoadState("loading"); setLoadError("");
@@ -280,7 +264,7 @@ export default function WishTreeExperience() {
   }, []);
 
   const refreshSharedWishes = useCallback(async () => {
-    if (isRefreshing || !mountedRef.current) return;
+    if (isRefreshing || isSending || !mountedRef.current) return;
     setIsRefreshing(true);
     try {
       const payload = await requestJson<{ blossoms: unknown; total: number }>("/api/wishes/canopy", { cache: "no-cache" });
@@ -297,7 +281,7 @@ export default function WishTreeExperience() {
     } finally {
       if (mountedRef.current) setIsRefreshing(false);
     }
-  }, [isRefreshing]);
+  }, [isRefreshing, isSending]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -318,6 +302,31 @@ export default function WishTreeExperience() {
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
   }, [loadState, refreshSharedWishes]);
+
+  useEffect(() => {
+    if (!flyingWish || flightTarget?.id !== flyingWish.id || flightTimerRef.current !== null) return;
+    setBurstToken((token) => token + 1);
+    setAnnouncement("心愿已化作信笺，正穿过桃花飞向枝头。");
+    flightTimerRef.current = window.setTimeout(() => {
+      if (!mountedRef.current) return;
+      setFlightArrived(true);
+      setAnnouncement("心笺已经抵达枝头，一朵新的心愿桃花正在绽放。");
+      flightTimerRef.current = window.setTimeout(() => {
+        flightTimerRef.current = null;
+        if (!mountedRef.current) return;
+        setBlossoms((current) => addNewestBlossom(current, flyingWish));
+        setTotalWishes((current) => current + 1);
+        setFlyingWish(null); setFlightTarget(null); setFlightArrived(false); setIsSending(false);
+        setAnnouncement("心愿已经抵达共享桃树，所有设备都能看到这朵花。");
+      }, BLOSSOM_GROWTH_MS);
+    }, LETTER_FLIGHT_MS);
+    return () => {
+      if (flightTimerRef.current !== null) {
+        window.clearTimeout(flightTimerRef.current);
+        flightTimerRef.current = null;
+      }
+    };
+  }, [flightTarget?.id, flyingWish]);
 
   useEffect(() => {
     if (!dialog) return;
@@ -433,28 +442,20 @@ export default function WishTreeExperience() {
     event.preventDefault(); if (isSending || !user) return;
     const wishText = draft.trim();
     if (!wishText) { setValidationMessage("先把心愿写下来吧。"); textareaRef.current?.focus(); return; }
-    const temporaryWish: Wish = { id: createTemporaryId(), text: wishText, owner: user.username, createdAt: new Date().toISOString() };
-    setAwakened(true); setFlyingWish(temporaryWish); setIsSending(true); setDialog(null);
-    setValidationMessage(""); setDraft(""); setBurstToken((token) => token + 1);
-    setAnnouncement("心愿已化作信笺，正穿过桃花飞向枝头。");
+    setAwakened(true); setIsSending(true); setDialog(null);
+    setValidationMessage(""); setDraft(""); setFlightTarget(null); setFlightArrived(false);
+    setAnnouncement("桃花信使正在接过你的心愿。");
     window.requestAnimationFrame(() => triggerRef.current?.focus());
-    const flightStartedAt = performance.now();
     try {
       const payload = await requestJson<{ wish?: unknown }>("/api/wishes", { method: "POST", body: JSON.stringify({ text: wishText }) });
       const createdWish = normalizeWish(payload.wish);
       if (!createdWish) throw new Error("桃花信使返回了无法识别的心愿。");
-      if (mountedRef.current) setFlyingWish(createdWish);
-      const remaining = Math.max(0, LETTER_FLIGHT_MS - (performance.now() - flightStartedAt));
-      await new Promise<void>((resolve) => { flightTimerRef.current = window.setTimeout(resolve, remaining); });
       if (!mountedRef.current) return;
-      setBlossoms((current) => addNewestBlossom(current, createdWish));
-      setTotalWishes((current) => current + 1);
-      setFlyingWish(null); setIsSending(false);
-      setAnnouncement("心愿已经抵达共享桃树，所有设备都能看到这朵花。"); flightTimerRef.current = null;
+      setFlyingWish(createdWish);
     } catch (error) {
       if (!mountedRef.current) return;
       const message = error instanceof Error ? error.message : "心愿未能送达，请重试。";
-      setFlyingWish(null); setIsSending(false); setDraft(wishText); setValidationMessage(message); setDialog("compose"); setAnnouncement(message);
+      setFlyingWish(null); setFlightTarget(null); setFlightArrived(false); setIsSending(false); setDraft(wishText); setValidationMessage(message); setDialog("compose"); setAnnouncement(message);
     }
   };
 
@@ -497,7 +498,9 @@ export default function WishTreeExperience() {
         <div className="wish-scene-mist wish-scene-mist--one" /><div className="wish-scene-mist wish-scene-mist--two" />
       </div>
       <div className="wish-tree-canvas">
-        <PeachTreeCanvas awakened={awakened} burstToken={burstToken} wishes={blossoms} totalWishes={totalWishes} onWishSelect={openWishFromCanvas} />
+        <PeachTreeCanvas awakened={awakened} burstToken={burstToken} wishes={blossoms}
+          pendingWish={flyingWish} totalWishes={totalWishes} onWishSelect={openWishFromCanvas}
+          onPendingWishTarget={handlePendingWishTarget} />
       </div>
       <header className="wish-tree-brand" aria-label="桃夭愿境">
         <span className="wish-tree-brand-seal" aria-hidden="true">愿</span><span className="wish-tree-brand-name">桃夭愿境</span>
@@ -513,7 +516,7 @@ export default function WishTreeExperience() {
       <div className="wish-community-panel" aria-label="共享心愿状态">
         <span className="wish-community-count"><strong>{totalWishes.toLocaleString("zh-CN")}</strong><small>朵心愿花</small></span>
         <button type="button" onClick={(event) => openBook(event.currentTarget)} disabled={loadState !== "ready"}>打开万愿花册</button>
-        <button className="wish-refresh-button" type="button" onClick={() => void refreshSharedWishes()} disabled={loadState !== "ready" || isRefreshing}>
+        <button className="wish-refresh-button" type="button" onClick={() => void refreshSharedWishes()} disabled={loadState !== "ready" || isRefreshing || isSending}>
           {isRefreshing ? "同步中…" : "同步"}
         </button>
       </div>
@@ -533,7 +536,7 @@ export default function WishTreeExperience() {
           style={{ "--ambient-x": `${blossom.x}%`, "--ambient-y": `${blossom.y}%`, "--ambient-size": blossom.size,
             "--ambient-delay": `${blossom.delay}s`, "--ambient-drift": `${index % 2 === 0 ? -1 : 1}` } as CSSProperties} />)}
       </div> : null}
-      {flyingWish ? <div className="wish-flight-layer" style={flightStyle(blossoms.length)} aria-hidden="true">
+      {flyingWish && !flightArrived && flightTarget?.id === flyingWish.id ? <div className="wish-flight-layer" style={flightStyle(flightTarget)} aria-hidden="true">
         <div className="wish-petal-vortex"><span className="wish-vortex-halo" />
           {VORTEX_PETALS.map((petal, index) => <i className="wish-vortex-petal" key={`${petal.angle}-${index}`}
             style={{ "--vortex-angle": `${petal.angle}deg`, "--vortex-radius": `${petal.radius}px`,

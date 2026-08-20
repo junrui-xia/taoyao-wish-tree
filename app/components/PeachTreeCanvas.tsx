@@ -6,13 +6,22 @@ export interface PeachTreeCanvasProps {
   awakened: boolean;
   burstToken: number;
   wishes: readonly WishCanvasItem[];
+  pendingWish?: WishCanvasItem | null;
   totalWishes?: number;
   onWishSelect?: (wishId: string, source: HTMLCanvasElement) => void;
+  onPendingWishTarget?: (target: WishScreenTarget | null) => void;
 }
 
 export type WishCanvasItem = {
   id: string;
   seed?: number | string;
+};
+
+export type WishScreenTarget = {
+  id: string;
+  x: number;
+  y: number;
+  radius: number;
 };
 
 type Point = { x: number; y: number };
@@ -65,6 +74,7 @@ type BurstPetal = {
 
 type BurstWave = {
   startedAt: number;
+  wishId: string | null;
   origin: Point;
   focus: Point;
   petals: BurstPetal[];
@@ -72,13 +82,17 @@ type BurstWave = {
 
 type SettledBloom = Point & {
   createdAt: number;
+  expiresAt: number;
+  wishId: string | null;
   phase: number;
+  radius: number;
   tone: number;
 };
 
 type SceneController = {
   repaint: () => void;
   triggerBurst: () => void;
+  updatePendingWish: () => void;
   updateWishes: () => void;
 };
 
@@ -90,6 +104,8 @@ type SharedWishPoint = Point & {
 
 const DESIGN_WIDTH = 1000;
 const DESIGN_HEIGHT = 900;
+const MAX_CANOPY_WISHES = 20_000;
+const WISH_ARRIVAL_MS = 2800;
 const TAU = Math.PI * 2;
 const WISH_HIT_CELL = 18;
 
@@ -138,7 +154,7 @@ function sharedWishRadius(count: number) {
 function layoutSharedWishes(wishes: readonly WishCanvasItem[]) {
   const occupied = new Uint8Array(SHARED_WISH_SLOTS.length);
   const ordered = [...wishes].sort((a, b) => a.id.localeCompare(b.id));
-  const radius = sharedWishRadius(ordered.length);
+  const baseRadius = sharedWishRadius(ordered.length);
   return ordered.map((wish, index): SharedWishPoint => {
     const source = `${wish.seed ?? ""}:${wish.id}`;
     const hash = hashText(source);
@@ -150,14 +166,25 @@ function layoutSharedWishes(wishes: readonly WishCanvasItem[]) {
     }
     if (probes < SHARED_WISH_SLOTS.length) occupied[slotIndex] = 1;
     const slot = SHARED_WISH_SLOTS[slotIndex];
+    const sizeVariation = 0.78 + (((hash >>> 8) & 0xffff) / 0xffff) * 0.44;
     return {
       id: wish.id,
       x: slot?.x ?? 90 + ((hash & 0xffff) / 0xffff) * 820,
       y: slot?.y ?? 70 + (((hash >>> 16) & 0xffff) / 0xffff) * 520,
-      radius,
+      radius: baseRadius * sizeVariation,
       tone: (hash + index) % 4,
     };
   });
+}
+
+function wishesWithPending(
+  wishes: readonly WishCanvasItem[],
+  pendingWish: WishCanvasItem,
+) {
+  return [
+    pendingWish,
+    ...wishes.filter((wish) => wish.id !== pendingWish.id),
+  ].slice(0, MAX_CANOPY_WISHES);
 }
 
 const clamp = (value: number, min = 0, max = 1) =>
@@ -448,13 +475,17 @@ export default function PeachTreeCanvas({
   awakened,
   burstToken,
   wishes,
+  pendingWish = null,
   totalWishes = wishes.length,
   onWishSelect,
+  onPendingWishTarget,
 }: PeachTreeCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const awakenedRef = useRef(awakened);
   const wishesRef = useRef(wishes);
+  const pendingWishRef = useRef(pendingWish);
   const onWishSelectRef = useRef(onWishSelect);
+  const onPendingWishTargetRef = useRef(onPendingWishTarget);
   const controllerRef = useRef<SceneController | null>(null);
   const previousBurstTokenRef = useRef(burstToken);
   const sceneMountedRef = useRef(false);
@@ -470,8 +501,18 @@ export default function PeachTreeCanvas({
   }, [wishes]);
 
   useEffect(() => {
+    pendingWishRef.current = pendingWish;
+    controllerRef.current?.updatePendingWish();
+  }, [pendingWish]);
+
+  useEffect(() => {
     onWishSelectRef.current = onWishSelect;
   }, [onWishSelect]);
+
+  useEffect(() => {
+    onPendingWishTargetRef.current = onPendingWishTarget;
+    controllerRef.current?.updatePendingWish();
+  }, [onPendingWishTarget]);
 
   useEffect(() => {
     if (!sceneMountedRef.current) {
@@ -507,8 +548,11 @@ export default function PeachTreeCanvas({
     let sceneOffsetX = 0;
     let sceneOffsetY = 0;
     let sharedWishPoints: SharedWishPoint[] = [];
+    let maximumSharedWishRadius = 0;
+    let pendingWishPoint: SharedWishPoint | null = null;
     let hoveredWishId: string | null = null;
     let hoveredWishPoint: SharedWishPoint | null = null;
+    let lastReportedTarget: WishScreenTarget | null = null;
     const fallingPetals: FallingPetal[] = [];
     const burstWaves: BurstWave[] = [];
     const settledBlooms: SettledBloom[] = [];
@@ -523,6 +567,10 @@ export default function PeachTreeCanvas({
 
     const rebuildSharedWishes = () => {
       sharedWishPoints = layoutSharedWishes(wishesRef.current);
+      maximumSharedWishRadius = sharedWishPoints.reduce(
+        (maximum, point) => Math.max(maximum, point.radius),
+        0,
+      );
       hoveredWishPoint = hoveredWishId
         ? sharedWishPoints.find((point) => point.id === hoveredWishId) ?? null
         : null;
@@ -577,22 +625,32 @@ export default function PeachTreeCanvas({
       const y = (clientY - bounds.top - sceneOffsetY) / sceneScale;
       const cellX = Math.floor(x / WISH_HIT_CELL);
       const cellY = Math.floor(y / WISH_HIT_CELL);
+      const minimumScreenHitRadius = window.matchMedia("(pointer: coarse)").matches ? 14 : 8;
+      const minimumDesignHitRadius = minimumScreenHitRadius / sceneScale;
+      const probeCells = Math.max(
+        1,
+        Math.ceil(
+          Math.max(minimumDesignHitRadius, maximumSharedWishRadius * 1.5) /
+            WISH_HIT_CELL,
+        ),
+      );
       let nearest: SharedWishPoint | null = null;
-      let nearestDistance = Number.POSITIVE_INFINITY;
-      for (let offsetY = -1; offsetY <= 1; offsetY += 1) {
-        for (let offsetX = -1; offsetX <= 1; offsetX += 1) {
+      let nearestScore = Number.POSITIVE_INFINITY;
+      for (let offsetY = -probeCells; offsetY <= probeCells; offsetY += 1) {
+        for (let offsetX = -probeCells; offsetX <= probeCells; offsetX += 1) {
           const bin = sharedWishBins.get(`${cellX + offsetX}:${cellY + offsetY}`) ?? [];
           for (const point of bin) {
             const distance = Math.hypot(point.x - x, point.y - y);
-            if (distance < nearestDistance) {
+            const hitRadius = Math.max(minimumDesignHitRadius, point.radius * 1.5);
+            const score = distance / hitRadius;
+            if (score <= 1 && score < nearestScore) {
               nearest = point;
-              nearestDistance = distance;
+              nearestScore = score;
             }
           }
         }
       }
-      const threshold = Math.max(7, sharedWishPoints[0]?.radius * 1.4 || 7);
-      return nearestDistance <= threshold ? nearest : null;
+      return nearest;
     };
 
     const createFallingPetal = (prewarm = false): FallingPetal => ({
@@ -627,7 +685,7 @@ export default function PeachTreeCanvas({
         nextHeight === cssHeight &&
         nextRatio === pixelRatio
       ) {
-        return;
+        return false;
       }
       cssWidth = nextWidth;
       cssHeight = nextHeight;
@@ -636,11 +694,10 @@ export default function PeachTreeCanvas({
       canvas.height = Math.max(1, Math.round(cssHeight * pixelRatio));
       context.imageSmoothingEnabled = true;
       context.imageSmoothingQuality = "high";
+      return true;
     };
 
-    const beginScene = () => {
-      context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-      context.clearRect(0, 0, cssWidth, cssHeight);
+    const updateSceneTransform = () => {
       const isPortrait = cssWidth / cssHeight < 0.78;
       sceneScale = isPortrait
         ? Math.max(
@@ -650,6 +707,70 @@ export default function PeachTreeCanvas({
         : Math.min(cssWidth / DESIGN_WIDTH, cssHeight / DESIGN_HEIGHT);
       sceneOffsetX = (cssWidth - DESIGN_WIDTH * sceneScale) / 2;
       sceneOffsetY = cssHeight - DESIGN_HEIGHT * sceneScale;
+    };
+
+    const rebuildPendingWishPoint = () => {
+      const pending = pendingWishRef.current;
+      pendingWishPoint = pending
+        ? (layoutSharedWishes(wishesWithPending(wishesRef.current, pending))
+            .find((point) => point.id === pending.id) ?? null)
+        : null;
+    };
+
+    const reportPendingWishTarget = () => {
+      const pending = pendingWishRef.current;
+      if (!pending) {
+        if (lastReportedTarget) {
+          lastReportedTarget = null;
+          onPendingWishTargetRef.current?.(null);
+        }
+        return;
+      }
+      resize();
+      updateSceneTransform();
+      const point = pendingWishPoint;
+      if (!point) return;
+      const bounds = canvas.getBoundingClientRect();
+      const target: WishScreenTarget = {
+        id: point.id,
+        x: bounds.left + sceneOffsetX + point.x * sceneScale,
+        y: bounds.top + sceneOffsetY + point.y * sceneScale,
+        radius: point.radius * sceneScale,
+      };
+      if (
+        lastReportedTarget?.id === target.id &&
+        Math.abs(lastReportedTarget.x - target.x) < 0.1 &&
+        Math.abs(lastReportedTarget.y - target.y) < 0.1 &&
+        Math.abs(lastReportedTarget.radius - target.radius) < 0.1
+      ) return;
+      lastReportedTarget = target;
+      onPendingWishTargetRef.current?.(target);
+    };
+
+    const retargetPendingEffects = () => {
+      const pending = pendingWishRef.current;
+      if (!pending) return;
+      const point = pendingWishPoint;
+      if (!point) return;
+      burstWaves.forEach((wave) => {
+        if (wave.wishId !== pending.id) return;
+        wave.focus.x = point.x;
+        wave.focus.y = point.y;
+        wave.petals.forEach((petal) => { petal.target = wave.focus; });
+      });
+      settledBlooms.forEach((bloom) => {
+        if (bloom.wishId !== pending.id) return;
+        bloom.x = point.x;
+        bloom.y = point.y;
+        bloom.radius = point.radius;
+        bloom.tone = point.tone;
+      });
+    };
+
+    const beginScene = () => {
+      context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+      context.clearRect(0, 0, cssWidth, cssHeight);
+      updateSceneTransform();
       context.save();
       context.translate(sceneOffsetX, sceneOffsetY);
       context.scale(sceneScale, sceneScale);
@@ -881,36 +1002,44 @@ export default function PeachTreeCanvas({
     };
 
     const drawSettledBlooms = (time: number) => {
-      settledBlooms.forEach((bloom) => {
-        if (time < bloom.createdAt) return;
+      for (let index = settledBlooms.length - 1; index >= 0; index -= 1) {
+        const bloom = settledBlooms[index];
+        if (time >= bloom.expiresAt) {
+          settledBlooms.splice(index, 1);
+          continue;
+        }
+        if (time < bloom.createdAt) continue;
         const growth = reducedMotion
           ? 1
           : easeOutCubic(clamp((time - bloom.createdAt) / 720));
-        const position = displacedPoint(bloom, time, reducedMotion ? 0 : 1);
+        const fade = 1 - clamp((time - (bloom.expiresAt - 850)) / 850);
+        const position = bloom;
         const pulse = reducedMotion
           ? 1
           : 1 + Math.sin(time * 0.0015 + bloom.phase) * 0.06;
-        const diameter = 75 * growth * pulse;
+        const diameter = bloom.radius * 3 * growth * pulse;
+        const haloRadius = Math.max(12, bloom.radius * 4.8) * growth;
         context.save();
         context.globalCompositeOperation = "screen";
+        context.globalAlpha = fade;
         const halo = context.createRadialGradient(
           position.x,
           position.y,
           2,
           position.x,
           position.y,
-          48 * growth,
+          haloRadius,
         );
         halo.addColorStop(0, `rgba(255, 235, 239, ${0.5 * growth})`);
         halo.addColorStop(0.34, `rgba(255, 111, 166, ${0.28 * growth})`);
         halo.addColorStop(1, "rgba(238, 74, 142, 0)");
         context.fillStyle = halo;
         context.beginPath();
-        context.arc(position.x, position.y, 48 * growth, 0, TAU);
+        context.arc(position.x, position.y, haloRadius, 0, TAU);
         context.fill();
         context.restore();
         context.save();
-        context.globalAlpha = growth;
+        context.globalAlpha = growth * fade;
         context.translate(position.x, position.y);
         context.rotate(bloom.phase * 0.16);
         context.drawImage(
@@ -921,7 +1050,7 @@ export default function PeachTreeCanvas({
           diameter,
         );
         context.restore();
-      });
+      }
     };
 
     const drawSharedWishLayer = () => {
@@ -956,7 +1085,7 @@ export default function PeachTreeCanvas({
       context.save();
       context.globalCompositeOperation = "screen";
       burstWaves.forEach((wave) => {
-        const progress = clamp((time - wave.startedAt) / 3300);
+        const progress = clamp((time - wave.startedAt) / WISH_ARRIVAL_MS);
         if (progress <= 0 || progress >= 1) return;
 
         if (progress < 0.34) {
@@ -1052,15 +1181,16 @@ export default function PeachTreeCanvas({
       }
 
       for (let index = burstWaves.length - 1; index >= 0; index -= 1) {
-        if (time - burstWaves[index].startedAt > 3500) {
+        if (time - burstWaves[index].startedAt > WISH_ARRIVAL_MS + 200) {
           burstWaves.splice(index, 1);
         }
       }
     };
 
     const draw = (time: number) => {
-      resize();
+      const didResize = resize();
       if (cssWidth <= 1 || cssHeight <= 1) return;
+      if (didResize) reportPendingWishTarget();
       beginScene();
       const motion = reducedMotion ? 0 : 1;
       drawGroundMist(time);
@@ -1114,7 +1244,8 @@ export default function PeachTreeCanvas({
 
     const triggerBurst = () => {
       const now = performance.now();
-      const focusCandidates = blossoms.filter(
+      const pendingPoint = pendingWishPoint;
+      const focusCandidates = pendingPoint ? [] : blossoms.filter(
         (blossom) =>
           blossom.layer > 0 &&
           blossom.x > 355 &&
@@ -1122,17 +1253,24 @@ export default function PeachTreeCanvas({
           blossom.y > 170 &&
           blossom.y < 480,
       );
-      const focusSource =
-        focusCandidates[Math.floor(particleRandom() * focusCandidates.length)] ?? {
-          x: 535,
-          y: 300,
-        };
+      const fallbackFocus = focusCandidates[
+        Math.floor(particleRandom() * focusCandidates.length)
+      ];
+      const focusSource = pendingPoint ?? {
+        x: fallbackFocus?.x ?? 535,
+        y: fallbackFocus?.y ?? 300,
+        radius: 10,
+        tone: fallbackFocus?.tone ?? 1,
+      };
       const focus = { x: focusSource.x, y: focusSource.y };
       settledBlooms.push({
         ...focus,
-        createdAt: reducedMotion ? now - 900 : now + 2700,
+        createdAt: now + WISH_ARRIVAL_MS,
+        expiresAt: now + WISH_ARRIVAL_MS + 1600,
+        wishId: pendingWishRef.current?.id ?? null,
         phase: particleRandom() * TAU,
-        tone: Math.floor(particleRandom() * 4),
+        radius: focusSource.radius,
+        tone: focusSource.tone,
       });
       if (settledBlooms.length > 12) settledBlooms.shift();
 
@@ -1147,11 +1285,10 @@ export default function PeachTreeCanvas({
       const petals: BurstPetal[] = [];
       const count = 68;
       for (let index = 0; index < count; index += 1) {
-        const target = blossoms[Math.floor(particleRandom() * blossoms.length)] ?? focus;
         petals.push({
           angle: (index / count) * TAU + (particleRandom() - 0.5) * 0.22,
           distance: 125 + particleRandom() * 245,
-          target: { x: target.x, y: target.y },
+          target: focus,
           size: 3.2 + particleRandom() * 4.8,
           spin: (-3 + particleRandom() * 6) * TAU,
           phase: particleRandom() * TAU,
@@ -1159,7 +1296,13 @@ export default function PeachTreeCanvas({
           tone: Math.floor(particleRandom() * 4),
         });
       }
-      burstWaves.push({ startedAt: now, origin, focus, petals });
+      burstWaves.push({
+        startedAt: now,
+        wishId: pendingWishRef.current?.id ?? null,
+        origin,
+        focus,
+        petals,
+      });
       startAnimation();
     };
 
@@ -1175,11 +1318,27 @@ export default function PeachTreeCanvas({
 
     const updateWishes = () => {
       rebuildSharedWishes();
+      rebuildPendingWishPoint();
+      retargetPendingEffects();
+      reportPendingWishTarget();
+      if (reducedMotion) draw(performance.now());
+    };
+
+    const updatePendingWish = () => {
+      rebuildPendingWishPoint();
+      retargetPendingEffects();
+      reportPendingWishTarget();
       if (reducedMotion) draw(performance.now());
     };
 
     rebuildSharedWishes();
-    controllerRef.current = { repaint, triggerBurst, updateWishes };
+    rebuildPendingWishPoint();
+    controllerRef.current = {
+      repaint,
+      triggerBurst,
+      updatePendingWish,
+      updateWishes,
+    };
     sceneMountedRef.current = true;
 
     const onMotionPreferenceChange = (event: MediaQueryListEvent) => {
@@ -1228,15 +1387,22 @@ export default function PeachTreeCanvas({
 
     const resizeObserver = new ResizeObserver(() => {
       resize();
+      reportPendingWishTarget();
       if (reducedMotion) draw(performance.now());
     });
+    const onViewportChange = () => reportPendingWishTarget();
     resizeObserver.observe(canvas);
     motionQuery.addEventListener("change", onMotionPreferenceChange);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("resize", onViewportChange);
+    window.addEventListener("scroll", onViewportChange, true);
+    window.visualViewport?.addEventListener("resize", onViewportChange);
+    window.visualViewport?.addEventListener("scroll", onViewportChange);
     canvas.addEventListener("pointermove", onPointerMove);
     canvas.addEventListener("pointerleave", onPointerLeave);
     canvas.addEventListener("click", onCanvasClick);
     resize();
+    reportPendingWishTarget();
     if (reducedMotion) draw(performance.now());
     else startAnimation();
 
@@ -1247,6 +1413,10 @@ export default function PeachTreeCanvas({
       resizeObserver.disconnect();
       motionQuery.removeEventListener("change", onMotionPreferenceChange);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("resize", onViewportChange);
+      window.removeEventListener("scroll", onViewportChange, true);
+      window.visualViewport?.removeEventListener("resize", onViewportChange);
+      window.visualViewport?.removeEventListener("scroll", onViewportChange);
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerleave", onPointerLeave);
       canvas.removeEventListener("click", onCanvasClick);

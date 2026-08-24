@@ -1,9 +1,22 @@
 /**
- * Self-contained login page. Keeping every asset inline means the authentication
- * gate does not need to expose a public static directory before sign-in.
+ * Self-contained login page apart from the deliberately public cinematic backdrop.
+ * All interactive behavior remains inline so authentication is still independent of
+ * the application bundle.
  */
-export function renderLoginPage(nonce) {
+export function renderLoginPage(nonce, returnTo = "/") {
   const safeNonce = String(nonce).replace(/[^A-Za-z0-9_-]/g, "");
+  const returnCandidate = typeof returnTo === "string" ? returnTo : "/";
+  const returnHasControlCharacters = Array.from(returnCandidate).some((character) => {
+    const code = character.charCodeAt(0);
+    return code <= 0x1f || code === 0x7f;
+  });
+  const safeReturnTo = returnCandidate.length <= 2048 && /^\/(?!\/)/.test(returnCandidate) && !returnCandidate.includes("\\") && !returnHasControlCharacters
+    ? returnCandidate
+    : "/";
+  const serializedReturnTo = JSON.stringify(safeReturnTo)
+    .replace(/</g, "\\u003c")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 
   return String.raw`<!doctype html>
 <html lang="zh-CN">
@@ -13,17 +26,18 @@ export function renderLoginPage(nonce) {
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#130f22">
   <title>桃夭愿境 · 登录</title>
+  <link rel="preload" as="image" href="/visuals/taoyao-login-cinematic.webp" type="image/webp" fetchpriority="high">
   <style nonce="${safeNonce}">
     :root {
-      --ink: #2d1731;
-      --rose: #ff9fc5;
-      --rose-light: #ffd8e8;
-      --gold: #f3d5a0;
-      --paper: rgba(255, 249, 250, .91);
-      --muted: #876f81;
+      --ink: #301a31;
+      --rose: #b96f91;
+      --rose-light: #f1d5e1;
+      --gold: #d1b477;
+      --paper: rgba(255, 249, 251, .76);
+      --muted: #705a6e;
       font-family: "Noto Serif SC", "Songti SC", "STSong", "Microsoft YaHei", serif;
       color: var(--ink);
-      background: #100d1c;
+      background: #090713;
     }
 
     * { box-sizing: border-box; }
@@ -35,23 +49,29 @@ export function renderLoginPage(nonce) {
       inset: 0;
       isolation: isolate;
       overflow: hidden;
-      background:
-        radial-gradient(circle at 76% 19%, rgba(255, 229, 238, .27) 0 4%, transparent 15%),
-        radial-gradient(circle at 64% 53%, rgba(151, 92, 151, .18), transparent 33%),
-        linear-gradient(145deg, #141225 0%, #29203a 44%, #67506b 74%, #c69ca1 115%);
+      background: #090713;
     }
 
-    .scene::before {
+    .scene::before, .scene::after {
       content: "";
       position: absolute;
       inset: 0;
-      z-index: -1;
-      opacity: .37;
-      background-image:
-        linear-gradient(112deg, transparent 46%, rgba(255,255,255,.05) 47%, transparent 48%),
-        radial-gradient(circle at 15% 30%, rgba(255,255,255,.12) 0 1px, transparent 1.8px);
-      background-size: 210px 210px, 73px 91px;
-      mask-image: linear-gradient(to bottom, #000, transparent 82%);
+      pointer-events: none;
+    }
+
+    .scene::before {
+      z-index: 0;
+      background: url("/visuals/taoyao-login-cinematic.webp") center center / cover no-repeat;
+      transform: scale(1.012);
+      transform-origin: center;
+    }
+
+    .scene::after {
+      z-index: 1;
+      background:
+        radial-gradient(circle at 73% 18%, rgba(255, 241, 224, .10), transparent 28%),
+        linear-gradient(90deg, rgba(7, 4, 17, .54) 0%, rgba(11, 7, 24, .24) 40%, rgba(8, 5, 19, .10) 70%, rgba(7, 4, 17, .32) 100%),
+        linear-gradient(180deg, rgba(8, 5, 18, .04), rgba(8, 5, 18, .24));
     }
 
     #realm {
@@ -59,8 +79,8 @@ export function renderLoginPage(nonce) {
       inset: 0;
       width: 100%;
       height: 100%;
-      z-index: 0;
-      filter: saturate(1.08);
+      z-index: 2;
+      pointer-events: none;
     }
 
     .moon {
@@ -75,6 +95,7 @@ export function renderLoginPage(nonce) {
       box-shadow: 0 0 38px rgba(255,226,238,.58), 0 0 110px rgba(255,181,218,.25);
       opacity: .78;
       animation: moon-breathe 7s ease-in-out infinite;
+      display: none;
     }
 
     .mountains {
@@ -88,26 +109,28 @@ export function renderLoginPage(nonce) {
         linear-gradient(218deg, transparent 0 42%, #30233d 42.3% 65%, transparent 65.3%) 35% 100%/48% 82% no-repeat,
         linear-gradient(148deg, transparent 0 42%, #1c192e 42.3% 64%, transparent 64.3%) 92% 100%/58% 92% no-repeat;
       filter: blur(1px);
+      display: none;
     }
 
     .mist {
       position: absolute;
-      z-index: 1;
+      z-index: 3;
       left: -35%;
       width: 170%;
       height: 18%;
       border-radius: 50%;
       pointer-events: none;
-      filter: blur(22px);
-      background: linear-gradient(90deg, transparent, rgba(255,238,246,.19) 24%, rgba(241,226,245,.32) 51%, rgba(255,235,243,.16) 72%, transparent);
+      filter: blur(24px);
+      background: linear-gradient(90deg, transparent, rgba(235,223,246,.12) 24%, rgba(255,239,247,.25) 51%, rgba(221,207,238,.11) 72%, transparent);
       animation: mist-drift 18s ease-in-out infinite alternate;
+      will-change: transform;
     }
     .mist.one { bottom: 8%; opacity: .9; }
     .mist.two { bottom: 28%; opacity: .47; animation-delay: -9s; animation-duration: 25s; }
 
     .shell {
       position: relative;
-      z-index: 4;
+      z-index: 5;
       display: grid;
       place-items: center;
       width: min(47%, 630px);
@@ -122,7 +145,7 @@ export function renderLoginPage(nonce) {
       color: rgba(255,246,247,.88);
       letter-spacing: .32em;
       font-size: 14px;
-      text-shadow: 0 2px 18px rgba(0,0,0,.35);
+      text-shadow: 0 2px 24px rgba(0,0,0,.58), 0 0 16px rgba(230,187,209,.16);
       user-select: none;
     }
 
@@ -141,17 +164,20 @@ export function renderLoginPage(nonce) {
     .card {
       position: relative;
       padding: 42px clamp(26px, 4vw, 45px) 30px;
-      border: 1px solid rgba(255,255,255,.46);
-      border-radius: 28px 8px 28px 8px;
+      border: 1px solid rgba(255,255,255,.64);
+      border-radius: 28px;
       background:
-        linear-gradient(140deg, rgba(255,255,255,.91), rgba(255,242,247,.78)),
+        linear-gradient(145deg, rgba(255,255,255,.84), rgba(255,244,249,.68)),
         var(--paper);
       box-shadow:
-        0 34px 90px rgba(17,9,28,.36),
-        0 1px 0 rgba(255,255,255,.8) inset,
-        0 0 0 7px rgba(255,255,255,.035);
-      backdrop-filter: blur(19px) saturate(1.2);
-      -webkit-backdrop-filter: blur(19px) saturate(1.2);
+        0 34px 95px rgba(8,4,20,.47),
+        0 0 46px rgba(224,156,190,.10),
+        0 1px 0 rgba(255,255,255,.90) inset,
+        0 0 0 1px rgba(209,180,119,.10) inset,
+        0 0 0 7px rgba(255,255,255,.025);
+      backdrop-filter: blur(24px) saturate(1.15);
+      -webkit-backdrop-filter: blur(24px) saturate(1.15);
+      color-scheme: light;
       overflow: hidden;
       animation: card-arrive .85s cubic-bezier(.2,.75,.2,1) both;
     }
@@ -162,19 +188,19 @@ export function renderLoginPage(nonce) {
       pointer-events: none;
     }
     .card::before {
-      width: 145px;
-      height: 145px;
-      top: -74px;
-      right: -60px;
-      border: 1px solid rgba(179,95,132,.21);
-      border-radius: 48% 52% 45% 55%;
-      box-shadow: 0 0 0 12px rgba(255,255,255,.18), 0 0 0 13px rgba(179,95,132,.08);
-      transform: rotate(34deg);
+      width: 230px;
+      height: 150px;
+      top: -96px;
+      right: -70px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(255,222,237,.42), rgba(209,180,119,.10) 42%, transparent 72%);
+      filter: blur(2px);
+      transform: rotate(18deg);
     }
     .card::after {
-      inset: 12px;
-      border: 1px solid rgba(139,74,111,.09);
-      border-radius: 21px 4px 21px 4px;
+      inset: 11px;
+      border: 1px solid rgba(132,82,112,.08);
+      border-radius: 19px;
     }
 
     .seal {
@@ -187,8 +213,8 @@ export function renderLoginPage(nonce) {
       margin: 0 auto 16px;
       border-radius: 50% 45% 52% 44%;
       color: #fff9f5;
-      background: linear-gradient(145deg, #d97594, #a84970);
-      box-shadow: 0 9px 20px rgba(151,56,94,.26), 0 0 0 4px rgba(208,112,149,.10);
+      background: linear-gradient(145deg, #b96f91, #815071);
+      box-shadow: 0 9px 22px rgba(82,41,73,.24), 0 0 0 4px rgba(193,127,158,.09), 0 0 20px rgba(209,180,119,.08);
       font-size: 21px;
       transform: rotate(-7deg);
     }
@@ -203,7 +229,8 @@ export function renderLoginPage(nonce) {
       font-size: clamp(30px, 3.4vw, 40px);
       letter-spacing: .22em;
       text-indent: .22em;
-      color: #4b2945;
+      color: #3b233a;
+      text-shadow: 0 1px 0 rgba(255,255,255,.58);
     }
 
     .subtitle {
@@ -223,7 +250,7 @@ export function renderLoginPage(nonce) {
     label {
       display: block;
       margin: 0 0 8px 3px;
-      color: #72556d;
+      color: #685064;
       font-size: 13px;
       letter-spacing: .1em;
     }
@@ -238,7 +265,7 @@ export function renderLoginPage(nonce) {
       height: 1px;
       transform: scaleX(0);
       transition: transform .3s ease;
-      background: linear-gradient(90deg, transparent, #cf769c, transparent);
+      background: linear-gradient(90deg, transparent, #b96f91, #d1b477, transparent);
     }
     .input-shell:focus-within::after { transform: scaleX(1); }
 
@@ -249,17 +276,17 @@ export function renderLoginPage(nonce) {
       border-radius: 13px 4px 13px 4px;
       outline: none;
       padding: 0 16px;
-      color: #42283f;
-      background: rgba(255,255,255,.61);
-      box-shadow: 0 3px 14px rgba(73,36,65,.035) inset;
+      color: #321d32;
+      background: rgba(255,255,255,.58);
+      box-shadow: 0 3px 14px rgba(73,36,65,.035) inset, 0 1px 0 rgba(255,255,255,.56);
       font: 15px/1.2 "Microsoft YaHei", sans-serif;
       transition: border-color .25s, box-shadow .25s, background .25s;
     }
     input::placeholder { color: #b8a5b2; }
     input:focus {
-      border-color: rgba(190,100,139,.5);
-      background: rgba(255,255,255,.91);
-      box-shadow: 0 0 0 4px rgba(215,116,158,.09);
+      border-color: rgba(177,105,143,.62);
+      background: rgba(255,255,255,.88);
+      box-shadow: 0 0 0 4px rgba(190,117,152,.11), 0 0 22px rgba(212,171,111,.07);
     }
 
     .error {
@@ -278,9 +305,9 @@ export function renderLoginPage(nonce) {
       border-radius: 14px 4px 14px 4px;
       overflow: hidden;
       color: #fff;
-      background: linear-gradient(110deg, #bc5e89, #da87a6 53%, #bc5e89);
+      background: linear-gradient(105deg, #80506f, #ad688a 54%, #b69265);
       background-size: 210% 100%;
-      box-shadow: 0 12px 26px rgba(153,61,101,.25);
+      box-shadow: 0 13px 30px rgba(75,34,69,.27), 0 1px 0 rgba(255,255,255,.22) inset;
       cursor: pointer;
       font: 500 15px/1 "Microsoft YaHei", sans-serif;
       letter-spacing: .22em;
@@ -295,7 +322,7 @@ export function renderLoginPage(nonce) {
       background: linear-gradient(100deg, transparent 25%, rgba(255,255,255,.34), transparent 75%);
       transition: transform .65s ease;
     }
-    .submit:hover { transform: translateY(-2px); box-shadow: 0 16px 30px rgba(153,61,101,.31); }
+    .submit:hover { transform: translateY(-2px); box-shadow: 0 17px 34px rgba(75,34,69,.33), 0 1px 0 rgba(255,255,255,.22) inset; }
     .submit:hover::after { transform: translateX(110%); }
     .submit:active { transform: translateY(0); }
     .submit:disabled { cursor: wait; filter: grayscale(.2); opacity: .72; transform: none; }
@@ -330,9 +357,14 @@ export function renderLoginPage(nonce) {
     }
     .switcher button:hover { color: #813454; }
 
+    .submit:focus-visible, .switcher button:focus-visible, input:focus-visible {
+      outline: 2px solid rgba(112,72,130,.72);
+      outline-offset: 3px;
+    }
+
     .footnote {
       position: absolute;
-      z-index: 3;
+      z-index: 5;
       bottom: max(19px, env(safe-area-inset-bottom));
       left: 0;
       width: min(47%, 630px);
@@ -343,19 +375,48 @@ export function renderLoginPage(nonce) {
       pointer-events: none;
     }
 
+    .scene::before,
+    .scene::after,
+    .shell,
+    .footnote {
+      transition: transform .9s cubic-bezier(.2,.7,.2,1), opacity .72s ease, filter .9s ease;
+    }
+    .scene.is-departing::before {
+      transform: scale(1.045);
+      filter: brightness(1.12) saturate(1.08);
+    }
+    .scene.is-departing::after { opacity: .34; }
+    .scene.is-departing .shell,
+    .scene.is-departing .footnote {
+      opacity: 0;
+      transform: translateX(-22px);
+    }
+    .scene.is-departing .mist { animation-duration: 1.2s; }
+    .scene.is-departing #realm { opacity: 1; }
+
     @keyframes moon-breathe { 50% { opacity: .95; transform: scale(1.025); } }
     @keyframes mist-drift { from { transform: translate3d(-5%,0,0) scaleY(.86); } to { transform: translate3d(7%,2vh,0) scaleY(1.08); } }
     @keyframes card-arrive { from { opacity: 0; transform: translateY(18px) rotateX(3deg); } to { opacity: 1; transform: none; } }
 
     @media (max-width: 850px) {
-      .scene { background: linear-gradient(155deg, #171326 0%, #30233c 50%, #70536f 100%); }
+      .scene::before { background-position: 64% center; }
+      .scene::after {
+        background:
+          linear-gradient(180deg, rgba(8,5,18,.20), rgba(8,5,18,.49)),
+          radial-gradient(circle at 50% 48%, rgba(11,7,21,.08), rgba(8,5,18,.38) 76%);
+      }
       .shell { width: 100%; padding: 76px 18px 56px; }
       .card-wrap { width: min(100%, 390px); }
-      .card { padding: 32px 25px 25px; background: linear-gradient(145deg, rgba(255,255,255,.92), rgba(255,242,247,.82)); }
+      .card {
+        padding: 32px 25px 25px;
+        background: linear-gradient(145deg, rgba(255,255,255,.89), rgba(255,244,249,.79));
+        backdrop-filter: blur(18px) saturate(1.1);
+        -webkit-backdrop-filter: blur(18px) saturate(1.1);
+      }
       .brand { left: 50%; top: 25px; transform: translateX(-50%); white-space: nowrap; }
       .footnote { width: 100%; }
-      .moon { right: 7%; top: 8%; opacity: .48; }
-      #realm { opacity: .8; }
+      #realm { opacity: .68; }
+      input { font-size: 16px; }
     }
 
     @media (max-height: 690px) {
@@ -441,7 +502,18 @@ export function renderLoginPage(nonce) {
       const switchCopy = document.getElementById("switch-copy");
       const title = document.getElementById("title");
       const subtitle = document.getElementById("subtitle");
+      const returnTo = ${serializedReturnTo};
       let registering = false;
+
+      function safeDestination(value) {
+        try {
+          const destination = new URL(typeof value === "string" ? value : returnTo, window.location.origin);
+          if (destination.origin === window.location.origin) {
+            return destination.pathname + destination.search + destination.hash;
+          }
+        } catch {}
+        return returnTo;
+      }
 
       function setMode(next) {
         registering = next;
@@ -486,7 +558,7 @@ export function renderLoginPage(nonce) {
             method: "POST",
             credentials: "same-origin",
             headers: { "Content-Type": "application/json", "Accept": "application/json" },
-            body: JSON.stringify({ username, password })
+            body: JSON.stringify({ username, password, returnTo })
           });
           const data = await response.json().catch(() => ({}));
           if (!response.ok) {
@@ -494,7 +566,9 @@ export function renderLoginPage(nonce) {
             return;
           }
           button.textContent = endpoint === "/api/register" ? "桃缘已结" : "愿境已启";
-          window.setTimeout(() => window.location.replace(data.redirect || "/"), 260);
+          document.querySelector(".scene")?.classList.add("is-departing");
+          const departureDelay = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 80 : 720;
+          window.setTimeout(() => window.location.replace(safeDestination(data.redirect)), departureDelay);
         } catch {
           error.textContent = "暂时无法连接愿境，请稍后再试";
         } finally {
@@ -518,8 +592,9 @@ export function renderLoginPage(nonce) {
 
       const canvas = document.getElementById("realm");
       const ctx = canvas.getContext("2d", { alpha: true });
-      const treeLayer = document.createElement("canvas");
-      const treeCtx = treeLayer.getContext("2d", { alpha: true });
+      const DRAW_PROCEDURAL_TREE = false;
+      const treeLayer = DRAW_PROCEDURAL_TREE ? document.createElement("canvas") : null;
+      const treeCtx = treeLayer?.getContext("2d", { alpha: true });
       const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
       const MAX_CANVAS_PIXELS = 3000000;
       const MOBILE_DPR_CAP = 1.35;
@@ -532,7 +607,7 @@ export function renderLoginPage(nonce) {
       let petals = [];
       let lights = [];
 
-      if (!ctx || !treeCtx) return;
+      if (!ctx || (DRAW_PROCEDURAL_TREE && !treeCtx)) return;
 
       function hash(seed) {
         const value = Math.sin(seed * 78.233 + 12.9898) * 43758.5453;
@@ -565,9 +640,11 @@ export function renderLoginPage(nonce) {
         canvas.style.width = width + "px";
         canvas.style.height = height + "px";
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        treeLayer.width = canvas.width;
-        treeLayer.height = canvas.height;
-        treeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (DRAW_PROCEDURAL_TREE) {
+          treeLayer.width = canvas.width;
+          treeLayer.height = canvas.height;
+          treeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
 
         const count = Math.max(36, Math.min(105, Math.round(width * height / 14500)));
         petals = Array.from({ length: count }, (_, index) => ({
@@ -586,7 +663,7 @@ export function renderLoginPage(nonce) {
           r: 1 + hash(index + 310) * 2,
           phase: hash(index + 340) * Math.PI * 2
         }));
-        drawTreeCache();
+        if (DRAW_PROCEDURAL_TREE) drawTreeCache();
         const frameTime = motion.matches ? 0 : performance.now();
         renderFrame(frameTime);
         last = frameTime;
@@ -715,10 +792,12 @@ export function renderLoginPage(nonce) {
 
       function renderFrame(time) {
         ctx.clearRect(0, 0, width, height);
-        ctx.save();
-        ctx.translate(motion.matches ? 0 : Math.sin(time * .00033) * 1.4, 0);
-        ctx.drawImage(treeLayer, 0, 0, width, height);
-        ctx.restore();
+        if (DRAW_PROCEDURAL_TREE) {
+          ctx.save();
+          ctx.translate(motion.matches ? 0 : Math.sin(time * .00033) * 1.4, 0);
+          ctx.drawImage(treeLayer, 0, 0, width, height);
+          ctx.restore();
+        }
         ctx.fillStyle = "#ffc1d8";
         petals.forEach((petal) => drawPetal(petal, motion.matches ? 0 : time));
         ctx.fillStyle = "#ffe6ad";

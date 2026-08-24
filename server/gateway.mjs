@@ -81,10 +81,18 @@ const LEGACY_WISHES_FILE = path.resolve(process.env.WISHES_FILE?.trim() || path.
 if (WISHES_DB === LEGACY_WISHES_FILE) throw new Error("WISHES_DB 不可与旧 WISHES_FILE 使用同一路径");
 const MAX_WISHES = readInteger("MAX_WISHES", 1_000_000, 20_000, 5_000_000);
 const MAX_USERS = readInteger("MAX_USERS", 10_000, 2, 100_000);
+const MAX_COMMENTS = readInteger("MAX_COMMENTS", 200_000, 1, 2_000_000);
+const MAX_LIKES = readInteger("MAX_LIKES", 1_000_000, 1, 5_000_000);
+const MAX_LIKES_PER_ACTOR = readInteger("MAX_LIKES_PER_ACTOR", 20_000, 1, 1_000_000);
+const MAX_TOGETHER_TREES = readInteger("MAX_TOGETHER_TREES", 100_000, 1, 1_000_000);
 const CANOPY_LIMIT = 20_000;
 const SESSION_TTL_SECONDS = readInteger("SESSION_TTL_SECONDS", 7 * 24 * 60 * 60, 300, 90 * 24 * 60 * 60);
 const TRUST_PROXY = readBoolean("TRUST_PROXY", false);
 const SESSION_COOKIE = "taoyao_session";
+const VISITOR_COOKIE = "taoyao_visitor";
+const VISITOR_COOKIE_BYTES = 32;
+const VISITOR_COOKIE_MAX_AGE_SECONDS = 400 * 24 * 60 * 60;
+const VISITOR_HASH_DOMAIN = Buffer.from("taoyao.site-visitor.v1\0", "utf8");
 const MAX_BODY_BYTES = 16 * 1024;
 
 const sessionSecretText = process.env.SESSION_SECRET;
@@ -126,11 +134,22 @@ const HASH_BYTES = 64;
 const USERNAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{2,23}$/;
 const WISH_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const LEGACY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const TOGETHER_ID_PATTERN = /^[A-Za-z0-9_-]{24}$/;
 const MAX_WISH_TEXT_LENGTH = 120;
+const MAX_COMMENT_TEXT_LENGTH = 150;
+const MAX_COMMENTS_PER_WISH = 100;
+const MAX_COMMENTS_PER_AUTHOR = 500;
+const MAX_NOTIFICATIONS_PER_RECIPIENT = 100;
+const MAX_TOGETHER_PER_CREATOR = 20;
+const MAX_TOGETHER_NICKNAME_LENGTH = 24;
+const MAX_TOGETHER_VOW_LENGTH = 150;
+const WISH_KINDS = new Set(["blossom", "golden", "red-knot", "lantern"]);
 
 let usersState;
 let usersByKey;
 let wishesDb;
+let insertSiteVisitorStatement;
+let countSiteVisitorsStatement;
 let canopyCache;
 let dummyPasswordRecord;
 let mutationTail = Promise.resolve();
@@ -194,6 +213,7 @@ function validateStoredState(value) {
     throw new Error("账号文件格式无效");
   }
   const names = new Set();
+  const normalizedUsers = [];
   for (const user of value.users) {
     if (!user || typeof user !== "object" || typeof user.username !== "string" || !USERNAME_PATTERN.test(user.username)) {
       throw new Error("账号文件中存在无效用户名");
@@ -201,10 +221,10 @@ function validateStoredState(value) {
     const key = normalizeUsername(user.username);
     if (user.usernameKey !== key || names.has(key)) throw new Error("账号文件中存在重复或未规范化的用户名");
     names.add(key);
-    if (user.role === undefined) user.role = "user";
-    if (!new Set(["user", "admin"]).has(user.role)) throw new Error(`账号 ${user.username} 的角色无效`);
-    if (user.authVersion === undefined) user.authVersion = 1;
-    if (!Number.isSafeInteger(user.authVersion) || user.authVersion < 1) throw new Error(`账号 ${user.username} 的会话版本无效`);
+    const role = user.role === undefined ? "user" : user.role;
+    if (!new Set(["user", "admin"]).has(role)) throw new Error(`账号 ${user.username} 的角色无效`);
+    const authVersion = user.authVersion === undefined ? 1 : user.authVersion;
+    if (!Number.isSafeInteger(authVersion) || authVersion < 1) throw new Error(`账号 ${user.username} 的会话版本无效`);
     const password = user.password;
     if (
       !password ||
@@ -227,8 +247,15 @@ function validateStoredState(value) {
       throw new Error(`账号 ${user.username} 的密码记录无法解码`);
     }
     if (salt.byteLength < 16 || hash.byteLength !== HASH_BYTES) throw new Error(`账号 ${user.username} 的密码记录长度无效`);
+    normalizedUsers.push(
+      role === user.role && authVersion === user.authVersion
+        ? user
+        : { ...user, role, authVersion }
+    );
   }
-  return value;
+  return normalizedUsers.every((user, index) => user === value.users[index])
+    ? value
+    : { ...value, users: normalizedUsers };
 }
 
 function validateStoredWishes(value) {
@@ -283,56 +310,49 @@ function serializeMutation(operation) {
 }
 
 async function initializeUsers() {
-  let needsWrite = false;
+  let usersFileExists = true;
   try {
     const serialized = await fs.readFile(USERS_FILE, "utf8");
     const parsed = JSON.parse(serialized);
-    needsWrite = parsed.users?.some((user) => user?.role === undefined || user?.authVersion === undefined) || false;
     usersState = validateStoredState(parsed);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
     usersState = { version: 1, users: [] };
-    needsWrite = true;
+    usersFileExists = false;
   }
 
-  let normalUser = usersState.users.find((user) => user.usernameKey === "user666");
-  if (!normalUser) {
-    normalUser = await createPasswordRecord("user666", "user666", "user");
-    usersState.users.push(normalUser);
-    needsWrite = true;
-  } else if (normalUser.role !== "user") {
-    if (normalUser.authVersion >= Number.MAX_SAFE_INTEGER) throw new Error("账号 user666 的会话版本已达到安全上限");
-    normalUser.role = "user";
-    normalUser.authVersion += 1;
-    needsWrite = true;
+  const existingAdmin = usersState.users.find((user) => user.usernameKey === "admin");
+  if (existingAdmin && existingAdmin.role !== "admin") {
+    throw new Error("账号 admin 已存在但不是管理员；为避免静默提权，网关已拒绝启动");
   }
 
-  const adminIndex = usersState.users.findIndex((user) => user.usernameKey === "admin");
-  const adminRecord = await createPasswordRecord("admin", "admin", "admin");
-  if (adminIndex === -1) {
-    usersState.users.push(adminRecord);
-    needsWrite = true;
-  } else {
-    const existingAdmin = usersState.users[adminIndex];
-    const existingHash = Buffer.from(existingAdmin.password.hash, "base64");
-    const candidateHash = await derivePassword("admin", Buffer.from(existingAdmin.password.salt, "base64"));
-    const passwordMatches = existingHash.byteLength === candidateHash.byteLength && timingSafeEqual(existingHash, candidateHash);
-    if (!passwordMatches || existingAdmin.role !== "admin") {
-      if (existingAdmin.authVersion >= Number.MAX_SAFE_INTEGER) throw new Error("管理员账号的会话版本已达到安全上限");
-      usersState.users[adminIndex] = {
-        ...adminRecord,
-        createdAt: existingAdmin.createdAt || adminRecord.createdAt,
-        authVersion: existingAdmin.authVersion + 1
-      };
-      needsWrite = true;
+  if (!existingAdmin) {
+    const bootstrapPassword = process.env.ADMIN_BOOTSTRAP_PASSWORD;
+    if (typeof bootstrapPassword !== "string" || bootstrapPassword.length === 0) {
+      throw new Error("缺少管理员账号 admin；首次启动必须通过 ADMIN_BOOTSTRAP_PASSWORD 提供强密码");
     }
+    const characterLength = [...bootstrapPassword].length;
+    if (
+      Buffer.byteLength(bootstrapPassword, "utf8") < 32 ||
+      characterLength > 128 ||
+      /\p{Cc}/u.test(bootstrapPassword)
+    ) {
+      throw new Error("ADMIN_BOOTSTRAP_PASSWORD 必须至少 32 个 UTF-8 字节、不超过 128 个字符、不含控制字符，且不得使用历史公开默认口令");
+    }
+    if (usersState.users.length >= MAX_USERS) {
+      throw new Error(`账号数量已达到 ${MAX_USERS} 的安全上限，无法引导管理员`);
+    }
+    const adminRecord = await createPasswordRecord("admin", bootstrapPassword, "admin");
+    usersState = validateStoredState({
+      ...usersState,
+      users: [...usersState.users, adminRecord]
+    });
+    await atomicWriteUsers(usersState);
+    usersFileExists = true;
+    console.info(`管理员账号已完成首次安全引导：${USERS_FILE}`);
   }
 
-  if (needsWrite) {
-    usersState = validateStoredState(usersState);
-    await atomicWriteUsers(usersState);
-    console.info(`账号文件已完成内置账号与角色迁移：${USERS_FILE}`);
-  } else {
+  if (usersFileExists) {
     await fs.chmod(USERS_FILE, 0o600).catch(() => {});
   }
   usersByKey = new Map(usersState.users.map((user) => [user.usernameKey, user]));
@@ -448,9 +468,14 @@ async function initializeWishes() {
     CREATE UNIQUE INDEX IF NOT EXISTS wishes_owner_legacy_unique
       ON wishes(owner_key, legacy_id) WHERE legacy_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS wishes_created_id_index ON wishes(created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS wishes_owner_index ON wishes(owner_key);
     CREATE TABLE IF NOT EXISTS gateway_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS site_visitors (
+      visitor_hash BLOB PRIMARY KEY,
+      first_seen_at TEXT NOT NULL
     ) STRICT;
     CREATE VIRTUAL TABLE IF NOT EXISTS wishes_fts USING fts5(
       text,
@@ -469,7 +494,72 @@ async function initializeWishes() {
       INSERT INTO wishes_fts(wishes_fts, rowid, text, owner) VALUES ('delete', old.rowid, old.text, old.owner);
       INSERT INTO wishes_fts(rowid, text, owner) VALUES (new.rowid, new.text, new.owner);
     END;
+    CREATE TABLE IF NOT EXISTS wish_decorations (
+      wish_id TEXT PRIMARY KEY REFERENCES wishes(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK (kind IN ('blossom', 'golden', 'red-knot', 'lantern'))
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS wish_likes (
+      wish_id TEXT NOT NULL REFERENCES wishes(id) ON DELETE CASCADE,
+      actor_key TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (wish_id, actor_key)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS wish_comments (
+      id TEXT PRIMARY KEY,
+      wish_id TEXT NOT NULL REFERENCES wishes(id) ON DELETE CASCADE,
+      author TEXT NOT NULL,
+      author_key TEXT NOT NULL,
+      text TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_wish_comments_wish_created
+      ON wish_comments(wish_id, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_wish_comments_author_created
+      ON wish_comments(author_key, created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS wish_notifications (
+      id TEXT PRIMARY KEY,
+      recipient_key TEXT NOT NULL,
+      type TEXT NOT NULL CHECK (type IN ('like', 'comment')),
+      wish_id TEXT NOT NULL REFERENCES wishes(id) ON DELETE CASCADE,
+      actor TEXT NOT NULL,
+      actor_key TEXT NOT NULL,
+      text TEXT NOT NULL,
+      comment_id TEXT REFERENCES wish_comments(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      read_at TEXT
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wish_notifications_like_unique
+      ON wish_notifications(recipient_key, wish_id, actor_key, type)
+      WHERE type = 'like';
+    CREATE INDEX IF NOT EXISTS idx_wish_notifications_recipient_created
+      ON wish_notifications(recipient_key, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_wish_notifications_recipient_unread
+      ON wish_notifications(recipient_key, created_at DESC)
+      WHERE read_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_wish_notifications_wish_id
+      ON wish_notifications(wish_id);
+    CREATE INDEX IF NOT EXISTS idx_wish_notifications_comment_id
+      ON wish_notifications(comment_id)
+      WHERE comment_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS together_trees (
+      id TEXT PRIMARY KEY,
+      creator_key TEXT NOT NULL,
+      nickname_a TEXT NOT NULL,
+      nickname_b TEXT NOT NULL,
+      vow TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_together_trees_creator_created
+      ON together_trees(creator_key, created_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_wish_likes_actor_created
+      ON wish_likes(actor_key, created_at DESC, wish_id);
   `);
+  insertSiteVisitorStatement = wishesDb.prepare(`
+    INSERT OR IGNORE INTO site_visitors (visitor_hash, first_seen_at)
+    VALUES (?, ?)
+  `);
+  countSiteVisitorsStatement = wishesDb.prepare("SELECT COUNT(*) AS total FROM site_visitors");
   const ftsVersion = wishesDb.prepare("SELECT value FROM gateway_meta WHERE key = ?").get("wishes_fts_v1");
   if (!ftsVersion) {
     runWishTransaction(() => {
@@ -509,14 +599,16 @@ function publicWish(wish) {
     text: wish.text,
     owner: wish.owner,
     createdAt: wish.createdAt ?? wish.created_at,
-    seed: Number(wish.seed)
+    seed: Number(wish.seed),
+    kind: WISH_KINDS.has(wish.kind) ? wish.kind : "blossom"
   };
 }
 
 function publicCanopyWish(wish) {
   return {
     id: wish.id,
-    seed: Number(wish.seed)
+    seed: Number(wish.seed),
+    kind: WISH_KINDS.has(wish.kind) ? wish.kind : "blossom"
   };
 }
 
@@ -526,8 +618,11 @@ function invalidateCanopyCache() {
 
 function findLegacyWish(user, legacyId) {
   return wishesDb.prepare(`
-    SELECT id, text, owner, created_at AS createdAt, seed
-    FROM wishes WHERE owner_key = ? AND legacy_id = ?
+    SELECT wishes.id, wishes.text, wishes.owner, wishes.created_at AS createdAt, wishes.seed,
+      COALESCE(decorations.kind, 'blossom') AS kind
+    FROM wishes
+    LEFT JOIN wish_decorations AS decorations ON decorations.wish_id = wishes.id
+    WHERE wishes.owner_key = ? AND wishes.legacy_id = ?
   `).get(user.usernameKey, legacyId);
 }
 
@@ -537,6 +632,11 @@ function validateWishInput(body) {
   if (text.length < 1 || text.length > MAX_WISH_TEXT_LENGTH) return { error: `愿望内容需为 1—${MAX_WISH_TEXT_LENGTH} 字` };
   if (hasControlCharacters(text, true)) return { error: "愿望内容包含无效字符" };
 
+  const kind = body.kind === undefined ? "blossom" : body.kind;
+  if (typeof kind !== "string" || !WISH_KINDS.has(kind)) {
+    return { error: "心愿形态无效" };
+  }
+
   let legacyId;
   if (Object.hasOwn(body, "legacyId")) {
     if (typeof body.legacyId !== "string" || !LEGACY_ID_PATTERN.test(body.legacyId)) {
@@ -544,7 +644,7 @@ function validateWishInput(body) {
     }
     legacyId = body.legacyId;
   }
-  return { text, legacyId };
+  return { text, legacyId, kind };
 }
 
 async function createWish(user, input) {
@@ -562,12 +662,18 @@ async function createWish(user, input) {
       owner: user.username,
       createdAt: new Date().toISOString(),
       seed: randomBytes(4).readUInt32BE(0),
+      kind: input.kind,
       ...(input.legacyId === undefined ? {} : { legacyId: input.legacyId })
     };
-    wishesDb.prepare(`
-      INSERT INTO wishes (id, text, owner, owner_key, created_at, seed, legacy_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(wish.id, wish.text, wish.owner, user.usernameKey, wish.createdAt, wish.seed, input.legacyId ?? null);
+    runWishTransaction(() => {
+      wishesDb.prepare(`
+        INSERT INTO wishes (id, text, owner, owner_key, created_at, seed, legacy_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(wish.id, wish.text, wish.owner, user.usernameKey, wish.createdAt, wish.seed, input.legacyId ?? null);
+      wishesDb.prepare(`
+        INSERT INTO wish_decorations (wish_id, kind) VALUES (?, ?)
+      `).run(wish.id, wish.kind);
+    });
     invalidateCanopyCache();
     return { wish, created: true };
   });
@@ -582,6 +688,321 @@ async function deleteWish(user, id) {
     invalidateCanopyCache();
     return { deleted: true };
   });
+}
+
+function validateAdminWishDeleteInput(body) {
+  if (Object.keys(body).some((key) => key !== "targetUsername" && key !== "kind")) {
+    return { error: "批量删除参数无效" };
+  }
+  if (typeof body.targetUsername !== "string") return { error: "目标用户名不能为空" };
+  const targetUsername = body.targetUsername.trim();
+  if (!targetUsername) return { error: "目标用户名不能为空" };
+  if (!USERNAME_PATTERN.test(targetUsername)) return { error: "目标用户名格式无效" };
+
+  const targetUser = usersByKey.get(normalizeUsername(targetUsername));
+  if (!targetUser) return { missing: true };
+
+  let kind;
+  if (Object.hasOwn(body, "kind")) {
+    if (typeof body.kind !== "string" || !WISH_KINDS.has(body.kind)) {
+      return { error: "心愿形态无效" };
+    }
+    kind = body.kind;
+  }
+  return { targetUsernameKey: targetUser.usernameKey, kind };
+}
+
+async function deleteWishesForOwner(targetUsernameKey, kind) {
+  return serializeMutation(() => {
+    const deleted = runWishTransaction(() => {
+      const result = kind === undefined
+        ? wishesDb.prepare("DELETE FROM wishes WHERE owner_key = ?").run(targetUsernameKey)
+        : wishesDb.prepare(`
+            DELETE FROM wishes
+            WHERE owner_key = ?
+              AND COALESCE(
+                (SELECT kind FROM wish_decorations WHERE wish_decorations.wish_id = wishes.id),
+                'blossom'
+              ) = ?
+          `).run(targetUsernameKey, kind);
+      if (wishesDb.prepare("PRAGMA foreign_key_check").get()) {
+        throw new Error("批量删除后外键级联校验失败");
+      }
+      return Number(result.changes);
+    });
+    if (deleted > 0) invalidateCanopyCache();
+    return { deleted };
+  });
+}
+
+function publicComment(comment) {
+  return {
+    id: comment.id,
+    author: comment.author,
+    text: comment.text,
+    createdAt: comment.createdAt ?? comment.created_at
+  };
+}
+
+function publicTogether(together) {
+  return {
+    id: together.id,
+    nicknameA: together.nicknameA ?? together.nickname_a,
+    nicknameB: together.nicknameB ?? together.nickname_b,
+    vow: together.vow,
+    createdAt: together.createdAt ?? together.created_at
+  };
+}
+
+function pruneRecipientNotifications(recipientKey) {
+  wishesDb.prepare(`
+    DELETE FROM wish_notifications
+    WHERE recipient_key = ? AND id IN (
+      SELECT id
+      FROM wish_notifications
+      WHERE recipient_key = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT -1 OFFSET ?
+    )
+  `).run(recipientKey, recipientKey, MAX_NOTIFICATIONS_PER_RECIPIENT);
+}
+
+function queryWishDetail(user, id) {
+  const wish = wishesDb.prepare(`
+    SELECT wishes.id, wishes.text, wishes.owner, wishes.created_at AS createdAt, wishes.seed,
+      COALESCE(decorations.kind, 'blossom') AS kind
+    FROM wishes
+    LEFT JOIN wish_decorations AS decorations ON decorations.wish_id = wishes.id
+    WHERE wishes.id = ?
+  `).get(id);
+  if (!wish) return null;
+
+  const likeCount = Number(wishesDb.prepare(
+    "SELECT COUNT(*) AS total FROM wish_likes WHERE wish_id = ?"
+  ).get(id).total);
+  const likedByMe = Boolean(wishesDb.prepare(
+    "SELECT 1 AS liked FROM wish_likes WHERE wish_id = ? AND actor_key = ?"
+  ).get(id, user.usernameKey));
+  const comments = wishesDb.prepare(`
+    SELECT id, author, text, created_at AS createdAt
+    FROM wish_comments
+    WHERE wish_id = ?
+    ORDER BY created_at DESC, id DESC
+    LIMIT 100
+  `).all(id).map(publicComment).reverse();
+  return { wish: publicWish(wish), likeCount, likedByMe, comments };
+}
+
+async function likeWish(user, wishId) {
+  return serializeMutation(() => runWishTransaction(() => {
+    const wish = wishesDb.prepare(
+      "SELECT owner_key FROM wishes WHERE id = ?"
+    ).get(wishId);
+    if (!wish) return { missing: true };
+
+    const existing = wishesDb.prepare(
+      "SELECT 1 AS liked FROM wish_likes WHERE wish_id = ? AND actor_key = ?"
+    ).get(wishId, user.usernameKey);
+    if (existing) {
+      const likeCount = Number(wishesDb.prepare(
+        "SELECT COUNT(*) AS total FROM wish_likes WHERE wish_id = ?"
+      ).get(wishId).total);
+      return { likeCount, liked: true };
+    }
+    const globalTotal = Number(wishesDb.prepare("SELECT COUNT(*) AS total FROM wish_likes").get().total);
+    if (globalTotal >= MAX_LIKES) return { full: "global" };
+    const actorTotal = Number(wishesDb.prepare(
+      "SELECT COUNT(*) AS total FROM wish_likes WHERE actor_key = ?"
+    ).get(user.usernameKey).total);
+    if (actorTotal >= MAX_LIKES_PER_ACTOR) return { full: "actor" };
+
+    const createdAt = new Date().toISOString();
+    wishesDb.prepare(`
+      INSERT INTO wish_likes (wish_id, actor_key, actor, created_at)
+      VALUES (?, ?, ?, ?)
+    `).run(wishId, user.usernameKey, user.username, createdAt);
+    if (wish.owner_key !== user.usernameKey) {
+      wishesDb.prepare(`
+        INSERT INTO wish_notifications
+          (id, recipient_key, type, wish_id, actor, actor_key, text, comment_id, created_at, read_at)
+        VALUES (?, ?, 'like', ?, ?, ?, '', NULL, ?, NULL)
+      `).run(randomUUID(), wish.owner_key, wishId, user.username, user.usernameKey, createdAt);
+      pruneRecipientNotifications(wish.owner_key);
+    }
+    const likeCount = Number(wishesDb.prepare(
+      "SELECT COUNT(*) AS total FROM wish_likes WHERE wish_id = ?"
+    ).get(wishId).total);
+    return { likeCount, liked: true };
+  }));
+}
+
+function validateCommentInput(body) {
+  if (!body || typeof body.text !== "string") return { error: "回响内容不能为空" };
+  const text = body.text.trim();
+  if (text.length < 1 || text.length > MAX_COMMENT_TEXT_LENGTH) {
+    return { error: `回响内容需为 1—${MAX_COMMENT_TEXT_LENGTH} 字` };
+  }
+  if (hasControlCharacters(text, true)) return { error: "回响内容包含无效字符" };
+  return { text };
+}
+
+async function createWishComment(user, wishId, input) {
+  return serializeMutation(() => runWishTransaction(() => {
+    const wish = wishesDb.prepare(
+      "SELECT owner_key FROM wishes WHERE id = ?"
+    ).get(wishId);
+    if (!wish) return { missing: true };
+
+    const globalTotal = Number(wishesDb.prepare("SELECT COUNT(*) AS total FROM wish_comments").get().total);
+    if (globalTotal >= MAX_COMMENTS) return { full: "global" };
+    const wishTotal = Number(wishesDb.prepare(
+      "SELECT COUNT(*) AS total FROM wish_comments WHERE wish_id = ?"
+    ).get(wishId).total);
+    if (wishTotal >= MAX_COMMENTS_PER_WISH) return { full: "wish" };
+    const authorTotal = Number(wishesDb.prepare(
+      "SELECT COUNT(*) AS total FROM wish_comments WHERE author_key = ?"
+    ).get(user.usernameKey).total);
+    if (authorTotal >= MAX_COMMENTS_PER_AUTHOR) return { full: "author" };
+
+    const comment = {
+      id: randomUUID(),
+      author: user.username,
+      text: input.text,
+      createdAt: new Date().toISOString()
+    };
+    wishesDb.prepare(`
+      INSERT INTO wish_comments (id, wish_id, author, author_key, text, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(comment.id, wishId, comment.author, user.usernameKey, comment.text, comment.createdAt);
+    if (wish.owner_key !== user.usernameKey) {
+      wishesDb.prepare(`
+        INSERT INTO wish_notifications
+          (id, recipient_key, type, wish_id, actor, actor_key, text, comment_id, created_at, read_at)
+        VALUES (?, ?, 'comment', ?, ?, ?, ?, ?, ?, NULL)
+      `).run(
+        randomUUID(),
+        wish.owner_key,
+        wishId,
+        user.username,
+        user.usernameKey,
+        comment.text,
+        comment.id,
+        comment.createdAt
+      );
+      pruneRecipientNotifications(wish.owner_key);
+    }
+    return { comment: publicComment(comment) };
+  }));
+}
+
+async function deleteWishComment(user, wishId, commentId) {
+  return serializeMutation(() => runWishTransaction(() => {
+    const comment = wishesDb.prepare(`
+      SELECT author_key FROM wish_comments WHERE id = ? AND wish_id = ?
+    `).get(commentId, wishId);
+    if (!comment) return { missing: true };
+    if (user.role !== "admin" && comment.author_key !== user.usernameKey) return { forbidden: true };
+    wishesDb.prepare(
+      "DELETE FROM wish_comments WHERE id = ? AND wish_id = ?"
+    ).run(commentId, wishId);
+    return { deleted: true };
+  }));
+}
+
+function queryEchoes(user) {
+  const unread = Number(wishesDb.prepare(`
+    SELECT COUNT(*) AS total
+    FROM wish_notifications
+    WHERE recipient_key = ? AND read_at IS NULL
+  `).get(user.usernameKey).total);
+  const echoes = wishesDb.prepare(`
+    SELECT id, type, wish_id AS wishId, actor, text, created_at AS createdAt
+    FROM wish_notifications
+    WHERE recipient_key = ?
+    ORDER BY created_at DESC, id DESC
+    LIMIT 100
+  `).all(user.usernameKey).map((echo) => ({
+    id: echo.id,
+    type: echo.type,
+    wishId: echo.wishId,
+    actor: echo.actor,
+    text: echo.text,
+    createdAt: echo.createdAt
+  }));
+  return { echoes, unread };
+}
+
+async function markEchoesRead(user) {
+  return serializeMutation(() => runWishTransaction(() => {
+    wishesDb.prepare(`
+      UPDATE wish_notifications SET read_at = ?
+      WHERE recipient_key = ? AND read_at IS NULL
+    `).run(new Date().toISOString(), user.usernameKey);
+    return { ok: true, unread: 0 };
+  }));
+}
+
+function validateTogetherInput(body) {
+  const nicknameA = typeof body?.nicknameA === "string" ? body.nicknameA.trim() : "";
+  const nicknameB = typeof body?.nicknameB === "string" ? body.nicknameB.trim() : "";
+  const vow = typeof body?.vow === "string" ? body.vow.trim() : "";
+  if (
+    nicknameA.length < 1 ||
+    nicknameA.length > MAX_TOGETHER_NICKNAME_LENGTH ||
+    hasControlCharacters(nicknameA)
+  ) {
+    return { error: `第一位昵称需为 1—${MAX_TOGETHER_NICKNAME_LENGTH} 字` };
+  }
+  if (
+    nicknameB.length < 1 ||
+    nicknameB.length > MAX_TOGETHER_NICKNAME_LENGTH ||
+    hasControlCharacters(nicknameB)
+  ) {
+    return { error: `第二位昵称需为 1—${MAX_TOGETHER_NICKNAME_LENGTH} 字` };
+  }
+  if (vow.length < 1 || vow.length > MAX_TOGETHER_VOW_LENGTH || hasControlCharacters(vow, true)) {
+    return { error: `共同誓言需为 1—${MAX_TOGETHER_VOW_LENGTH} 字` };
+  }
+  return { nicknameA, nicknameB, vow };
+}
+
+async function createTogether(user, input) {
+  return serializeMutation(() => runWishTransaction(() => {
+    const globalTotal = Number(wishesDb.prepare("SELECT COUNT(*) AS total FROM together_trees").get().total);
+    if (globalTotal >= MAX_TOGETHER_TREES) return { full: "global" };
+    const creatorTotal = Number(wishesDb.prepare(
+      "SELECT COUNT(*) AS total FROM together_trees WHERE creator_key = ?"
+    ).get(user.usernameKey).total);
+    if (creatorTotal >= MAX_TOGETHER_PER_CREATOR) return { full: "creator" };
+    const together = {
+      id: randomBytes(18).toString("base64url"),
+      nicknameA: input.nicknameA,
+      nicknameB: input.nicknameB,
+      vow: input.vow,
+      createdAt: new Date().toISOString()
+    };
+    wishesDb.prepare(`
+      INSERT INTO together_trees
+        (id, creator_key, nickname_a, nickname_b, vow, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      together.id,
+      user.usernameKey,
+      together.nicknameA,
+      together.nicknameB,
+      together.vow,
+      together.createdAt
+    );
+    return { together: publicTogether(together) };
+  }));
+}
+
+function queryTogether(id) {
+  const together = wishesDb.prepare(`
+    SELECT id, nickname_a AS nicknameA, nickname_b AS nicknameB, vow, created_at AS createdAt
+    FROM together_trees WHERE id = ?
+  `).get(id);
+  return together ? publicTogether(together) : null;
 }
 
 async function verifyUser(username, password, syntacticallyValid) {
@@ -694,6 +1115,62 @@ function clearSessionCookie(req) {
   return `${makeSessionCookie(req, "", 0)}; Expires=Thu, 01 Jan 1970 00:00:00 GMT`;
 }
 
+function makeVisitorCookie(req, value) {
+  const attributes = [
+    `${VISITOR_COOKIE}=${value}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${VISITOR_COOKIE_MAX_AGE_SECONDS}`
+  ];
+  if (COOKIE_SECURE || effectiveProtocol(req) === "https") attributes.push("Secure");
+  return attributes.join("; ");
+}
+
+function decodeVisitorCookie(value) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) return null;
+  const decoded = Buffer.from(value, "base64url");
+  if (decoded.byteLength !== VISITOR_COOKIE_BYTES || decoded.toString("base64url") !== value) return null;
+  return decoded;
+}
+
+function visitorHash(identifier) {
+  return createHmac("sha256", SESSION_SECRET)
+    .update(VISITOR_HASH_DOMAIN)
+    .update(identifier)
+    .digest();
+}
+
+function isCountableHtmlNavigation(req, pathname) {
+  if (req.method !== "GET" || (pathname !== "/" && pathname !== "/login")) return false;
+  const purpose = `${req.headers.purpose || ""},${req.headers["sec-purpose"] || ""}`.toLowerCase();
+  if (purpose.includes("prefetch")) return false;
+  const destination = String(req.headers["sec-fetch-dest"] || "").toLowerCase();
+  const mode = String(req.headers["sec-fetch-mode"] || "").toLowerCase();
+  const accept = String(req.headers.accept || "").toLowerCase();
+  return destination === "document" || mode === "navigate" || accept.includes("text/html");
+}
+
+function recordSiteVisitor(req) {
+  const presentedValue = readCookie(req, VISITOR_COOKIE);
+  const presentedIdentifier = decodeVisitorCookie(presentedValue);
+  const identifier = presentedIdentifier || randomBytes(VISITOR_COOKIE_BYTES);
+  try {
+    insertSiteVisitorStatement.run(visitorHash(identifier), new Date().toISOString());
+  } catch (error) {
+    console.error(`访客统计写入失败：${error.message}`);
+  }
+  if (presentedIdentifier) return null;
+  return makeVisitorCookie(req, identifier.toString("base64url"));
+}
+
+function appendSetCookie(res, cookies) {
+  const additions = Array.isArray(cookies) ? cookies : [cookies];
+  const current = res.getHeader("Set-Cookie");
+  const existing = current === undefined ? [] : Array.isArray(current) ? current : [String(current)];
+  res.setHeader("Set-Cookie", [...existing, ...additions]);
+}
+
 function directPeerIp(req) {
   const direct = req.socket.remoteAddress || "unknown";
   return direct.startsWith("::ffff:") ? direct.slice(7) : direct;
@@ -781,9 +1258,30 @@ function sendText(req, res, status, text) {
 function redirect(req, res, location, clearCookie = false) {
   applyCommonSecurityHeaders(req, res);
   const headers = { Location: location, "Cache-Control": "no-store" };
-  if (clearCookie) headers["Set-Cookie"] = clearSessionCookie(req);
+  if (clearCookie) appendSetCookie(res, clearSessionCookie(req));
   res.writeHead(303, headers);
   res.end();
+}
+
+function safeReturnTo(value) {
+  if (
+    typeof value !== "string" ||
+    value.length < 1 ||
+    value.length > 2048 ||
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    value.includes("\\") ||
+    hasControlCharacters(value)
+  ) {
+    return "/";
+  }
+  try {
+    const parsed = new URL(value, "http://gateway.invalid");
+    if (parsed.origin !== "http://gateway.invalid") return "/";
+    return `${parsed.pathname}${parsed.search}${parsed.hash}` || "/";
+  } catch {
+    return "/";
+  }
 }
 
 function requestHost(req) {
@@ -873,7 +1371,11 @@ async function handleLogin(req, res, host) {
     return sendJson(req, res, 401, { error: "账号或密码不正确" });
   }
   const cookie = makeSessionCookie(req, signSession(user));
-  return sendJson(req, res, 200, { ok: true, redirect: "/", user: publicUser(user) }, { "Set-Cookie": cookie });
+  return sendJson(req, res, 200, {
+    ok: true,
+    redirect: safeReturnTo(body.returnTo),
+    user: publicUser(user)
+  }, { "Set-Cookie": cookie });
 }
 
 async function handleRegister(req, res, host) {
@@ -900,7 +1402,11 @@ async function handleRegister(req, res, host) {
   if (result.duplicate) return sendJson(req, res, 409, { error: "这个账号已经存在，请换一个名字" });
   if (result.full) return sendJson(req, res, 409, { error: `账号数量已达到 ${MAX_USERS} 个的安全上限` });
   const cookie = makeSessionCookie(req, signSession(result.user));
-  return sendJson(req, res, 201, { ok: true, redirect: "/", user: publicUser(result.user) }, { "Set-Cookie": cookie });
+  return sendJson(req, res, 201, {
+    ok: true,
+    redirect: safeReturnTo(body.returnTo),
+    user: publicUser(result.user)
+  }, { "Set-Cookie": cookie });
 }
 
 function handleMe(req, res, user) {
@@ -941,10 +1447,18 @@ function ftsLiteral(value) {
 }
 
 function parseWishListQuery(parsedUrl) {
-  const allowed = new Set(["limit", "cursor", "q"]);
+  const allowed = new Set(["limit", "cursor", "q", "kind"]);
   for (const key of parsedUrl.searchParams.keys()) {
-    if (!allowed.has(key) || parsedUrl.searchParams.getAll(key).length !== 1) return { error: "愿望查询参数无效" };
+    if (!allowed.has(key) || (key !== "kind" && parsedUrl.searchParams.getAll(key).length !== 1)) {
+      return { error: "愿望查询参数无效" };
+    }
   }
+
+  const rawKinds = parsedUrl.searchParams.getAll("kind");
+  if (rawKinds.length > WISH_KINDS.size || rawKinds.some((kind) => !WISH_KINDS.has(kind))) {
+    return { error: "心愿形态筛选参数无效" };
+  }
+  const kinds = [...new Set(rawKinds)];
 
   const rawLimit = parsedUrl.searchParams.get("limit");
   if (rawLimit !== null && !/^[1-9]\d{0,2}$/.test(rawLimit)) return { error: "limit 必须是 1—100 的整数" };
@@ -960,18 +1474,25 @@ function parseWishListQuery(parsedUrl) {
   const rawCursor = parsedUrl.searchParams.get("cursor");
   const cursor = rawCursor === null ? null : parseWishCursor(rawCursor);
   if (rawCursor !== null && !cursor) return { error: "分页游标无效或已经损坏" };
-  return { limit, query, cursor };
+  return { limit, query, cursor, kinds };
 }
 
 function queryWishPage(input) {
   const filterParts = [];
   const filterValues = [];
   const fromClause = input.query
-    ? " FROM wishes AS wishes JOIN wishes_fts ON wishes_fts.rowid = wishes.rowid"
-    : " FROM wishes AS wishes";
+    ? ` FROM wishes AS wishes
+        JOIN wishes_fts ON wishes_fts.rowid = wishes.rowid
+        LEFT JOIN wish_decorations AS decorations ON decorations.wish_id = wishes.id`
+    : ` FROM wishes AS wishes
+        LEFT JOIN wish_decorations AS decorations ON decorations.wish_id = wishes.id`;
   if (input.query) {
     filterParts.push("wishes_fts MATCH ?");
     filterValues.push(ftsLiteral(input.query));
+  }
+  if (input.kinds.length) {
+    filterParts.push(`COALESCE(decorations.kind, 'blossom') IN (${input.kinds.map(() => "?").join(", ")})`);
+    filterValues.push(...input.kinds);
   }
   const totalWhere = filterParts.length ? ` WHERE ${filterParts.join(" AND ")}` : "";
   const total = Number(wishesDb.prepare(`SELECT COUNT(*) AS total${fromClause}${totalWhere}`).get(...filterValues).total);
@@ -984,7 +1505,8 @@ function queryWishPage(input) {
   }
   const pageWhere = pageParts.length ? ` WHERE ${pageParts.join(" AND ")}` : "";
   const rows = wishesDb.prepare(`
-    SELECT wishes.id, wishes.text, wishes.owner, wishes.created_at AS createdAt, wishes.seed
+    SELECT wishes.id, wishes.text, wishes.owner, wishes.created_at AS createdAt, wishes.seed,
+      COALESCE(decorations.kind, 'blossom') AS kind
     ${fromClause}${pageWhere}
     ORDER BY wishes.created_at DESC, wishes.id DESC
     LIMIT ?
@@ -1002,7 +1524,11 @@ function currentCanopy() {
   if (canopyCache) return canopyCache;
   const total = Number(wishesDb.prepare("SELECT COUNT(*) AS total FROM wishes").get().total);
   const blossoms = wishesDb.prepare(`
-    SELECT id, seed FROM wishes ORDER BY created_at DESC, id DESC LIMIT ?
+    SELECT wishes.id, wishes.seed, COALESCE(decorations.kind, 'blossom') AS kind
+    FROM wishes
+    LEFT JOIN wish_decorations AS decorations ON decorations.wish_id = wishes.id
+    ORDER BY wishes.created_at DESC, wishes.id DESC
+    LIMIT ?
   `).all(CANOPY_LIMIT).map(publicCanopyWish);
   const serialized = JSON.stringify({ blossoms, total, shown: blossoms.length });
   const fingerprint = createHmac("sha256", SESSION_SECRET).update(serialized).digest("base64url").slice(0, 32);
@@ -1078,11 +1604,9 @@ async function handleWishById(req, res, host, user, id) {
   if (req.method === "GET") {
     const retry = consumeRateLimit(`wishes:detail:${user.usernameKey}:${clientIp(req)}`, 120, 60 * 1000);
     if (retry) return sendJson(req, res, 429, { error: "查看愿望过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
-    const wish = wishesDb.prepare(`
-      SELECT id, text, owner, created_at AS createdAt, seed FROM wishes WHERE id = ?
-    `).get(id);
-    if (!wish) return sendJson(req, res, 404, { error: "愿望不存在或已经被删除" });
-    return sendJson(req, res, 200, { wish: publicWish(wish) });
+    const detail = queryWishDetail(user, id);
+    if (!detail) return sendJson(req, res, 404, { error: "愿望不存在或已经被删除" });
+    return sendJson(req, res, 200, detail);
   }
   if (req.method !== "DELETE") return rejectMethod(req, res, ["GET", "DELETE"]);
   if (!hasTrustedOrigin(req, host)) return sendJson(req, res, 403, { error: "请求来源校验失败" });
@@ -1096,9 +1620,148 @@ async function handleWishById(req, res, host, user, id) {
   return res.end();
 }
 
+async function handleWishLike(req, res, host, user, wishId) {
+  if (req.method !== "POST") return rejectMethod(req, res, ["POST"]);
+  if (!hasTrustedOrigin(req, host)) return sendJson(req, res, 403, { error: "请求来源校验失败" });
+  const retry = consumeRateLimit(`wishes:like:${user.usernameKey}:${clientIp(req)}`, 120, 10 * 60 * 1000);
+  if (retry) return sendJson(req, res, 429, { error: "赠予春风过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+  const globalRetry = consumeRateLimit("wishes:like:global", 3000, 10 * 60 * 1000);
+  if (globalRetry) return sendJson(req, res, 429, { error: "当前赠予春风的人较多，请稍后再试" }, { "Retry-After": String(globalRetry) });
+
+  const result = await likeWish(user, wishId);
+  if (result.missing) return sendJson(req, res, 404, { error: "愿望不存在或已经被删除" });
+  if (result.full === "actor") return sendJson(req, res, 409, { error: "你赠予的春风已达到安全容量上限" });
+  if (result.full === "global") return sendJson(req, res, 409, { error: "全站春风记录已达到安全容量上限" });
+  return sendJson(req, res, 200, result);
+}
+
+async function handleWishComments(req, res, host, user, wishId) {
+  if (req.method !== "POST") return rejectMethod(req, res, ["POST"]);
+  if (!hasTrustedOrigin(req, host)) return sendJson(req, res, 403, { error: "请求来源校验失败" });
+  const retry = consumeRateLimit(`wishes:comment:${user.usernameKey}:${clientIp(req)}`, 30, 10 * 60 * 1000);
+  if (retry) return sendJson(req, res, 429, { error: "寄送回响过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+  const globalRetry = consumeRateLimit("wishes:comment:global", 600, 10 * 60 * 1000);
+  if (globalRetry) return sendJson(req, res, 429, { error: "当前寄送回响的人较多，请稍后再试" }, { "Retry-After": String(globalRetry) });
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return sendJson(req, res, error.statusCode || 400, { error: error.message });
+  }
+  const input = validateCommentInput(body);
+  if (input.error) return sendJson(req, res, 400, { error: input.error });
+  const result = await createWishComment(user, wishId, input);
+  if (result.missing) return sendJson(req, res, 404, { error: "愿望不存在或已经被删除" });
+  if (result.full === "wish") return sendJson(req, res, 409, { error: `每个愿望最多保留 ${MAX_COMMENTS_PER_WISH} 缕回响` });
+  if (result.full === "author") return sendJson(req, res, 409, { error: `你寄出的回响已达到 ${MAX_COMMENTS_PER_AUTHOR} 条安全上限` });
+  if (result.full === "global") return sendJson(req, res, 409, { error: `全站回响已达到 ${MAX_COMMENTS} 条安全容量上限` });
+  return sendJson(req, res, 201, result);
+}
+
+async function handleWishCommentById(req, res, host, user, wishId, commentId) {
+  if (req.method !== "DELETE") return rejectMethod(req, res, ["DELETE"]);
+  if (!hasTrustedOrigin(req, host)) return sendJson(req, res, 403, { error: "请求来源校验失败" });
+  const retry = consumeRateLimit(`wishes:comment-delete:${user.usernameKey}:${clientIp(req)}`, 60, 10 * 60 * 1000);
+  if (retry) return sendJson(req, res, 429, { error: "删除回响过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+
+  const result = await deleteWishComment(user, wishId, commentId);
+  if (result.missing) return sendJson(req, res, 404, { error: "回响不存在或已经被删除" });
+  if (result.forbidden) return sendJson(req, res, 403, { error: "只能删除自己寄出的回响" });
+  applyCommonSecurityHeaders(req, res);
+  res.writeHead(204, { "Cache-Control": "no-store" });
+  return res.end();
+}
+
+function handleEchoes(req, res, user) {
+  if (req.method !== "GET") return rejectMethod(req, res, ["GET"]);
+  const retry = consumeRateLimit(`echoes:get:${user.usernameKey}:${clientIp(req)}`, 120, 60 * 1000);
+  if (retry) return sendJson(req, res, 429, { error: "查看春风回响过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+  return sendJson(req, res, 200, queryEchoes(user));
+}
+
+async function handleEchoesRead(req, res, host, user) {
+  if (req.method !== "POST") return rejectMethod(req, res, ["POST"]);
+  if (!hasTrustedOrigin(req, host)) return sendJson(req, res, 403, { error: "请求来源校验失败" });
+  const retry = consumeRateLimit(`echoes:read:${user.usernameKey}:${clientIp(req)}`, 60, 10 * 60 * 1000);
+  if (retry) return sendJson(req, res, 429, { error: "标记回响过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+  return sendJson(req, res, 200, await markEchoesRead(user));
+}
+
+async function handleTogether(req, res, host, user) {
+  if (req.method !== "POST") return rejectMethod(req, res, ["POST"]);
+  if (!hasTrustedOrigin(req, host)) return sendJson(req, res, 403, { error: "请求来源校验失败" });
+  const retry = consumeRateLimit(`together:create:${user.usernameKey}:${clientIp(req)}`, 20, 60 * 60 * 1000);
+  if (retry) return sendJson(req, res, 429, { error: "结伴同心创建过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+  const globalRetry = consumeRateLimit("together:create:global", 300, 60 * 60 * 1000);
+  if (globalRetry) return sendJson(req, res, 429, { error: "当前结伴同心的人较多，请稍后再试" }, { "Retry-After": String(globalRetry) });
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return sendJson(req, res, error.statusCode || 400, { error: error.message });
+  }
+  const input = validateTogetherInput(body);
+  if (input.error) return sendJson(req, res, 400, { error: input.error });
+  const result = await createTogether(user, input);
+  if (result.full === "creator") return sendJson(req, res, 409, { error: `每位许愿人最多保留 ${MAX_TOGETHER_PER_CREATOR} 份同心约定` });
+  if (result.full === "global") return sendJson(req, res, 409, { error: `同心约定已达到 ${MAX_TOGETHER_TREES} 条安全容量上限` });
+  return sendJson(req, res, 201, result);
+}
+
+function handleTogetherById(req, res, user, id) {
+  if (req.method !== "GET") return rejectMethod(req, res, ["GET"]);
+  const retry = consumeRateLimit(`together:get:${user.usernameKey}:${clientIp(req)}`, 120, 60 * 1000);
+  if (retry) return sendJson(req, res, 429, { error: "查看同心树过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+  const together = queryTogether(id);
+  if (!together) return sendJson(req, res, 404, { error: "同心约定不存在或已经失效" });
+  return sendJson(req, res, 200, { together });
+}
+
+function handleVisitorStats(req, res, user) {
+  if (req.method !== "GET") return rejectMethod(req, res, ["GET"]);
+  if (user.role !== "admin" || user.usernameKey !== "admin") {
+    return sendJson(req, res, 403, { error: "仅主管理员可查看访客统计" });
+  }
+  const retry = consumeRateLimit(`visitor-stats:${user.usernameKey}:${clientIp(req)}`, 120, 60 * 1000);
+  if (retry) {
+    return sendJson(req, res, 429, { error: "查看访客统计过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+  }
+  const uniqueVisitors = Number(countSiteVisitorsStatement.get().total);
+  return sendJson(req, res, 200, { uniqueVisitors });
+}
+
+async function handleAdminWishes(req, res, host, user) {
+  if (req.method !== "DELETE") return rejectMethod(req, res, ["DELETE"]);
+  if (user.role !== "admin" || user.usernameKey !== "admin") {
+    return sendJson(req, res, 403, { error: "仅主管理员可批量删除愿望" });
+  }
+  if (!hasTrustedOrigin(req, host)) return sendJson(req, res, 403, { error: "请求来源校验失败" });
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch (error) {
+    return sendJson(req, res, error.statusCode || 400, { error: error.message });
+  }
+  const input = validateAdminWishDeleteInput(body);
+  if (input.error) return sendJson(req, res, 400, { error: input.error });
+  if (input.missing) return sendJson(req, res, 404, { error: "目标账号不存在" });
+
+  const retry = consumeRateLimit(`wishes:admin-delete:${user.usernameKey}:${clientIp(req)}`, 60, 10 * 60 * 1000);
+  if (retry) {
+    return sendJson(req, res, 429, { error: "批量删除操作过于频繁，请稍后再试" }, { "Retry-After": String(retry) });
+  }
+  return sendJson(req, res, 200, await deleteWishesForOwner(input.targetUsernameKey, input.kind));
+}
+
 function stripGatewayCookie(header) {
   if (typeof header !== "string") return undefined;
-  const kept = header.split(";").filter((part) => part.trim().split("=", 1)[0] !== SESSION_COOKIE);
+  const kept = header.split(";").filter((part) => {
+    const name = part.trim().split("=", 1)[0];
+    return name !== SESSION_COOKIE && name !== VISITOR_COOKIE;
+  });
   return kept.length > 0 ? kept.join(";") : undefined;
 }
 
@@ -1148,6 +1811,10 @@ function copyProxyHeaders(proxyRes, res) {
   for (const [name, value] of Object.entries(proxyRes.headers)) {
     const lower = name.toLowerCase();
     if (value === undefined || HOP_BY_HOP_HEADERS.has(lower) || connectionTokens.includes(lower) || lower === "server" || lower === "x-powered-by") continue;
+    if (lower === "set-cookie") {
+      appendSetCookie(res, value);
+      continue;
+    }
     res.setHeader(name, value);
   }
   const location = proxyRes.headers.location;
@@ -1203,7 +1870,13 @@ function proxyRequest(req, res, parsedUrl, host) {
   req.pipe(proxyReq);
 }
 
-const EXEMPT_PATHS = new Set(["/login", "/api/login", "/api/register", "/healthz"]);
+const EXEMPT_PATHS = new Set([
+  "/login",
+  "/api/login",
+  "/api/register",
+  "/healthz",
+  "/visuals/taoyao-login-cinematic.webp"
+]);
 
 async function route(req, res) {
   applyCommonSecurityHeaders(req, res);
@@ -1220,6 +1893,10 @@ async function route(req, res) {
     return sendText(req, res, 400, "请求地址无效");
   }
   const pathname = parsedUrl.pathname;
+  if (isCountableHtmlNavigation(req, pathname)) {
+    const visitorCookie = recordSiteVisitor(req);
+    if (visitorCookie) appendSetCookie(res, visitorCookie);
+  }
   const presentedCookie = readCookie(req, SESSION_COOKIE);
   const user = verifySession(req);
 
@@ -1227,7 +1904,13 @@ async function route(req, res) {
     if (pathname.startsWith("/api/")) {
       return sendJson(req, res, 401, { error: "登录状态已失效，请重新登录" }, presentedCookie ? { "Set-Cookie": clearSessionCookie(req) } : {});
     }
-    return redirect(req, res, "/login", Boolean(presentedCookie));
+    const returnTo = new Set(["GET", "HEAD"]).has(req.method) && pathname === "/"
+      ? safeReturnTo(`${pathname}${parsedUrl.search}`)
+      : "/";
+    const loginLocation = returnTo === "/"
+      ? "/login"
+      : `/login?return_to=${encodeURIComponent(returnTo)}`;
+    return redirect(req, res, loginLocation, Boolean(presentedCookie));
   }
 
   if (pathname === "/healthz") {
@@ -1237,25 +1920,41 @@ async function route(req, res) {
 
   if (pathname === "/login") {
     if (!new Set(["GET", "HEAD"]).has(req.method)) return rejectMethod(req, res, ["GET", "HEAD"]);
-    if (user) return redirect(req, res, "/");
+    const returnTo = safeReturnTo(parsedUrl.searchParams.get("return_to"));
+    if (user) return redirect(req, res, returnTo);
     const nonce = randomBytes(18).toString("base64url");
-    res.setHeader("Content-Security-Policy", `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
+    res.setHeader("Content-Security-Policy", `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`);
+    if (presentedCookie) appendSetCookie(res, clearSessionCookie(req));
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store, max-age=0",
-      ...(presentedCookie ? { "Set-Cookie": clearSessionCookie(req) } : {})
+      "Cache-Control": "no-store, max-age=0"
     });
     if (req.method === "HEAD") return res.end();
-    return res.end(renderLoginPage(nonce));
+    return res.end(renderLoginPage(nonce, returnTo));
   }
 
   if (pathname === "/api/login") return handleLogin(req, res, host);
   if (pathname === "/api/register") return handleRegister(req, res, host);
   if (pathname === "/api/me") return handleMe(req, res, user);
+  if (pathname === "/api/admin/visitor-stats") return handleVisitorStats(req, res, user);
+  if (pathname === "/api/admin/wishes") return handleAdminWishes(req, res, host, user);
+  if (pathname === "/api/echoes/read") return handleEchoesRead(req, res, host, user);
+  if (pathname === "/api/echoes") return handleEchoes(req, res, user);
+  if (pathname === "/api/together") return handleTogether(req, res, host, user);
+  const togetherMatch = pathname.match(/^\/api\/together\/([A-Za-z0-9_-]{24})$/);
+  if (togetherMatch && TOGETHER_ID_PATTERN.test(togetherMatch[1])) {
+    return handleTogetherById(req, res, user, togetherMatch[1]);
+  }
   if (pathname === "/api/wishes/canopy") return handleCanopy(req, res, user);
   if (pathname === "/api/wishes") return handleWishes(req, res, host, user, parsedUrl);
-  const wishDeleteMatch = pathname.match(/^\/api\/wishes\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/);
-  if (wishDeleteMatch) return handleWishById(req, res, host, user, wishDeleteMatch[1]);
+  const wishLikeMatch = pathname.match(/^\/api\/wishes\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/likes$/);
+  if (wishLikeMatch) return handleWishLike(req, res, host, user, wishLikeMatch[1]);
+  const wishCommentsMatch = pathname.match(/^\/api\/wishes\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/comments$/);
+  if (wishCommentsMatch) return handleWishComments(req, res, host, user, wishCommentsMatch[1]);
+  const wishCommentMatch = pathname.match(/^\/api\/wishes\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/comments\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/);
+  if (wishCommentMatch) return handleWishCommentById(req, res, host, user, wishCommentMatch[1], wishCommentMatch[2]);
+  const wishMatch = pathname.match(/^\/api\/wishes\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/);
+  if (wishMatch) return handleWishById(req, res, host, user, wishMatch[1]);
 
   if (pathname === "/api/logout") {
     if (req.method !== "POST") return rejectMethod(req, res, ["POST"]);

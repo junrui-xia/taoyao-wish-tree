@@ -1,6 +1,8 @@
 {
-  "name": "taohua-wish-tree",
+  "name": "taoyao-wish-tree",
   "version": "0.1.0",
+  "description": "桃夭愿境 — interactive peach-blossom wish tree web app (Next.js + TypeScript)",
+  "license": "MIT",
   "private": true,
   "engines": {
     "node": ">=22.13.0"
